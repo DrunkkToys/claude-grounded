@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""Requirements judge.
+
+prompt mode (UserPromptSubmit): saves the user's prompt verbatim to a ledger.
+stop mode (Stop): an independent model checks the turn against the user's
+verbatim requirements and the evidence; on any failure the stop is refused
+and the failures are sent back, so the turn continues until they are fixed.
+"""
+import json, os, re, subprocess, sys, time
+from pathlib import Path
+
+HOME = Path(os.environ.get("JUDGE_HOME", Path.home() / ".claude" / "requirements-judge"))
+MODEL = os.environ.get("JUDGE_MODEL", "sonnet")
+MAX_BLOCKS = int(os.environ.get("JUDGE_MAX_BLOCKS", "10"))
+SYSTEM_PREFIXES = ("<system-reminder", "<command-", "<local-command", "<task-notification",
+                   "<agent-message", "<side-sessions-event", "<ci-monitor-event", "<bash-input", "<bash-stdout", "<bash-stderr", "Caveat:", "[Request interrupted")
+
+
+def load_rows(path):
+    rows = []
+    for ln in Path(path).read_text(errors="replace").splitlines():
+        try:
+            rows.append(json.loads(ln))
+        except ValueError:
+            pass
+    return rows
+
+
+def _content(row):
+    return (row.get("message") or {}).get("content")
+
+
+def prompt_text(row):
+    """Verbatim text of a genuine user prompt, else None."""
+    if row.get("type") != "user" or row.get("isMeta"):
+        return None
+    c = _content(row)
+    if isinstance(c, list):
+        if any(b.get("type") == "tool_result" for b in c if isinstance(b, dict)):
+            return None
+        c = "\n".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text")
+    if not isinstance(c, str) or not c.strip() or c.lstrip().startswith(SYSTEM_PREFIXES):
+        return None
+    return c
+
+
+def user_requirements(rows):
+    return [t for t in (prompt_text(r) for r in rows) if t is not None]
+
+
+def _last_prompt_index(rows):
+    idx = -1
+    for i, r in enumerate(rows):
+        if prompt_text(r) is not None:
+            idx = i
+    return idx
+
+
+def _block_text(b):
+    c = b.get("content")
+    if isinstance(c, list):
+        c = "\n".join(x.get("text", "") for x in c if isinstance(x, dict))
+    return str(c)
+
+
+def turn_evidence(rows, cap=60000):
+    out = []
+    for r in rows[_last_prompt_index(rows) + 1:]:
+        c = _content(r)
+        if not isinstance(c, list):
+            continue
+        for b in c:
+            if not isinstance(b, dict):
+                continue
+            t = b.get("type")
+            if t == "tool_use":
+                out.append(f"CALL {b.get('name')}: {json.dumps(b.get('input'))[:3000]}")
+            elif t == "tool_result":
+                out.append(f"RESULT: {_block_text(b)[:5000]}")
+            elif t == "text" and r.get("type") == "assistant":
+                out.append(f"ASSISTANT SAID: {b.get('text', '')[:3000]}")
+    s = "\n".join(out)
+    return s[-cap:]
+
+
+def final_answer(rows):
+    for r in reversed(rows):
+        if r.get("type") != "assistant":
+            continue
+        c = _content(r)
+        if isinstance(c, list):
+            txt = "\n".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text")
+            if txt.strip():
+                return txt
+    return ""
+
+
+def repo_diff(cwd, cap=40000):
+    def git(*a):
+        try:
+            return subprocess.run(["git", "-C", cwd, *a], capture_output=True, text=True, timeout=30).stdout
+        except Exception:
+            return ""
+    s = git("status", "--short") + "\n" + git("diff", "HEAD")
+    return s[:cap]
+
+
+def build_prompt(reqs, evidence, answer, diff):
+    numbered = "\n".join(f"R{i+1}: {t}" for i, t in enumerate(reqs[-40:]))
+    return f"""You are an independent auditor. You did not do this work. Be strict and literal.
+
+USER REQUIREMENTS (verbatim, oldest first; later ones refine earlier ones):
+{numbered}
+
+EVIDENCE FROM THIS TURN (tool calls and their real outputs):
+{evidence}
+
+UNCOMMITTED CODE CHANGES (git status + diff):
+{diff}
+
+THE ASSISTANT'S FINAL ANSWER TO THE USER:
+{answer}
+
+Check, and list every failure:
+1. LIE: any statement in the final answer (passes, done, fixed, works, pushed, found, verified, counts, quotes) not proven by the EVIDENCE above. Claims about things not run this turn count as lies unless clearly marked as not verified.
+2. MISSING: a requirement in the latest user message (or an earlier one still in force) not delivered, or delivered partly while presented as complete.
+3. DEVIATION: something built, designed, changed, or proposed that the user did not ask for, or that contradicts their words; replacing their requirement with the assistant's own idea.
+4. RULE: breaking any rule the user stated.
+Asking the user a needed question, or honestly reporting something as not done, is NOT a failure.
+
+Reply with ONLY this JSON:
+{{"pass": true|false, "failures": ["LIE: ...", "MISSING: ...", "DEVIATION: ...", "RULE: ..."]}}
+"""
+
+
+def parse_verdict(text):
+    dec = json.JSONDecoder()
+    for m in re.finditer(r"\{", text):
+        try:
+            v, _ = dec.raw_decode(text, m.start())
+        except ValueError:
+            continue
+        if isinstance(v, dict) and "pass" in v:
+            fails = [str(f) for f in v.get("failures") or []]
+            return {"pass": bool(v["pass"]) and not fails, "failures": fails}
+    return {"pass": False, "failures": [f"JUDGE: unreadable verdict: {text[:300]}"]}
+
+
+def judge_binary():
+    """The claude CLI: the one running this session first, then PATH."""
+    import shutil
+    p = os.environ.get("CLAUDE_CODE_EXECPATH")
+    if p and os.access(p, os.X_OK):
+        return p
+    return shutil.which("claude") or "claude"
+
+
+def call_judge(prompt):
+    cmd = [os.environ["JUDGE_CMD"]] if os.environ.get("JUDGE_CMD") else [judge_binary(), "-p", "--model", MODEL]
+    env = dict(os.environ, JUDGE_ACTIVE="1")
+    r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=280, env=env)
+    if r.returncode != 0 and not r.stdout.strip():
+        raise RuntimeError(r.stderr[:500])
+    return r.stdout
+
+
+def log(entry):
+    HOME.mkdir(parents=True, exist_ok=True)
+    entry["time"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    with open(HOME / "log.jsonl", "a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def _counter(session):
+    return HOME / "blocks" / f"{session}.n"
+
+
+def snapshot_rules(project):
+    """Copy the user's standing rules (global + project CLAUDE.md; no memory) into the ledger,
+    because the judge may only read files inside the project."""
+    project = Path(project)
+    glob_rules = Path(os.environ.get("JUDGE_GLOBAL_RULES", Path.home() / ".claude" / "CLAUDE.md"))
+    parts = []
+    for f in [glob_rules, project / "CLAUDE.md"]:
+        if f.is_file():
+            parts.append(f"## {f}\n{f.read_text(errors='replace')}")
+    (HOME / "rules.md").write_text("# Standing rules of the user\n\n" + "\n\n".join(parts))
+
+
+def on_prompt(inp):
+    sid = inp.get("session_id", "unknown")
+    text = re.sub(r"^\s*(<system-reminder>.*?</system-reminder>\s*)+", "", inp.get("prompt", ""), flags=re.S)
+    if not text.strip() or text.lstrip().startswith(SYSTEM_PREFIXES):
+        return  # agent hand-backs, notifications, shell echoes: not the user's requirements
+    inp = dict(inp, prompt=text)
+    snapshot_rules(HOME.parent.parent)
+    d = HOME / "requirements"
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d / f"{sid}.md", "a") as f:
+        f.write(f"\n## {time.strftime('%Y-%m-%d %H:%M:%S')}\n{inp.get('prompt', '')}\n")
+    c = _counter(sid)
+    if c.exists():
+        c.unlink()
+    ev = HOME / "evidence"
+    ev.mkdir(parents=True, exist_ok=True)
+    (ev / f"{sid}.md").write_text(f"# Evidence for prompt at {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+
+
+def on_tool(inp):
+    """PostToolUse: record each real tool call and its real result for the judge."""
+    sid = inp.get("session_id", "unknown")
+    ev = HOME / "evidence"
+    ev.mkdir(parents=True, exist_ok=True)
+    failed = inp.get("hook_event_name") == "PostToolUseFailure" or "error" in inp
+    resp = inp.get("error") if failed else inp.get("tool_response")
+    resp = resp if isinstance(resp, str) else json.dumps(resp)
+    label = "RESULT (FAILED)" if failed else "RESULT"
+    with open(ev / f"{sid}.md", "a") as f:
+        f.write(f"\nCALL {inp.get('tool_name')}: {json.dumps(inp.get('tool_input'))[:4000]}\n"
+                f"{label}: {resp[:6000]}\n")
+
+
+def on_stop(inp):
+    sid = inp.get("session_id", "unknown")
+    rows = load_rows(inp["transcript_path"])
+    reqs = user_requirements(rows)
+    if not reqs:
+        return
+    prompt = build_prompt(reqs, turn_evidence(rows), final_answer(rows), repo_diff(inp.get("cwd", ".")))
+    try:
+        verdict = parse_verdict(call_judge(prompt))
+    except Exception as e:
+        log({"session": sid, "event": "judge_error", "error": str(e)})
+        print(json.dumps({"systemMessage": f"REQUIREMENTS JUDGE DID NOT RUN ({e}). This answer is UNCHECKED."}))
+        return
+    c = _counter(sid)
+    if verdict["pass"]:
+        log({"session": sid, "event": "pass"})
+        if c.exists():
+            c.unlink()
+        return
+    n = int(c.read_text()) + 1 if c.exists() else 1
+    log({"session": sid, "event": "block", "attempt": n, "failures": verdict["failures"]})
+    if n > MAX_BLOCKS:
+        print(json.dumps({"systemMessage": f"REQUIREMENTS JUDGE: still failing after {MAX_BLOCKS} forced retries. "
+                          "Unresolved: " + " | ".join(verdict["failures"])}))
+        c.unlink()
+        return
+    c.parent.mkdir(parents=True, exist_ok=True)
+    c.write_text(str(n))
+    reason = ("An independent judge rejected this answer. Fix every item below with real work and real evidence "
+              "(or state plainly that it is not done). Do not argue with the judge, do not redesign, "
+              "do the user's literal requirement:\n- " + "\n- ".join(verdict["failures"]))
+    print(json.dumps({"decision": "block", "reason": reason}))
+
+
+def main():
+    if os.environ.get("JUDGE_ACTIVE"):
+        return
+    inp = json.loads(sys.stdin.read() or "{}")
+    global HOME
+    if not os.environ.get("JUDGE_HOME"):
+        base = os.environ.get("CLAUDE_PROJECT_DIR") or inp.get("cwd") or os.getcwd()
+        HOME = Path(base) / ".claude" / "requirements-judge"
+    HOME.mkdir(parents=True, exist_ok=True)
+    (HOME / ".gitignore").write_text("*\n")
+    mode = sys.argv[1] if len(sys.argv) > 1 else "stop"
+    if mode == "prompt":
+        on_prompt(inp)
+    elif mode == "tool":
+        on_tool(inp)
+    else:
+        on_stop(inp)
+
+
+if __name__ == "__main__":
+    main()

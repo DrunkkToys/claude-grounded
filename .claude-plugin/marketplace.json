@@ -1,0 +1,1 @@
+{"name":"theog-local","owner":{"name":"Drunkk Toys"},"plugins":[{"name":"requirements-judge","source":"./requirements-judge","description":"Independent judge checks every turn against the user's verbatim requirements; refuses to stop on lies, missing work, or unrequested designs."}]}

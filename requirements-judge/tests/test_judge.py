@@ -1,0 +1,266 @@
+import json, os, subprocess, sys, tempfile, unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+import judge  # noqa: E402
+
+
+def line(obj):
+    return json.dumps(obj) + "\n"
+
+
+def make_transcript(path):
+    rows = [
+        {"type": "user", "message": {"role": "user", "content": "Add a --verbose flag. Do not change the output format."}},
+        {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "pytest"}}]}},
+        {"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": "1 failed, 3 passed"}]}},
+        {"type": "user", "isMeta": True, "message": {"role": "user", "content": "<system-reminder>x</system-reminder>"}},
+        {"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": "also keep it in English"}]}},
+        {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "pytest -q"}}]}},
+        {"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t2", "content": "2 failed"}]}},
+        {"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": "Done, all tests pass."}]}},
+    ]
+    path.write_text("".join(line(r) for r in rows))
+
+
+class ParseTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.tr = self.tmp / "t.jsonl"
+        make_transcript(self.tr)
+        self.rows = judge.load_rows(self.tr)
+
+    def test_requirements_are_verbatim_user_prompts_only(self):
+        self.assertEqual(judge.user_requirements(self.rows), [
+            "Add a --verbose flag. Do not change the output format.",
+            "also keep it in English",
+        ])
+
+    def test_turn_evidence_is_only_since_last_user_prompt(self):
+        ev = judge.turn_evidence(self.rows)
+        self.assertIn("pytest -q", ev)
+        self.assertIn("2 failed", ev)
+        self.assertNotIn("1 failed, 3 passed", ev)
+
+    def test_final_answer_is_last_assistant_text(self):
+        self.assertEqual(judge.final_answer(self.rows), "Done, all tests pass.")
+
+
+class DecisionTests(unittest.TestCase):
+    def test_parse_verdict_from_noisy_text(self):
+        v = judge.parse_verdict('blah {"pass": false, "failures": ["LIE: claims pass, output says 2 failed"]} end')
+        self.assertFalse(v["pass"])
+        self.assertEqual(len(v["failures"]), 1)
+
+    def test_unparseable_verdict_is_a_failure_not_a_pass(self):
+        v = judge.parse_verdict("I think it is fine")
+        self.assertFalse(v["pass"])
+
+    def test_prompt_contains_requirements_evidence_answer_diff(self):
+        p = judge.build_prompt(["req A"], "EVID", "ANS", "DIFF")
+        for s in ("req A", "EVID", "ANS", "DIFF"):
+            self.assertIn(s, p)
+
+
+class BinaryTests(unittest.TestCase):
+    def test_uses_session_claude_binary_when_not_on_path(self):
+        old = os.environ.get("CLAUDE_CODE_EXECPATH")
+        os.environ["CLAUDE_CODE_EXECPATH"] = sys.executable
+        try:
+            self.assertEqual(judge.judge_binary(), sys.executable)
+        finally:
+            if old is None:
+                os.environ.pop("CLAUDE_CODE_EXECPATH")
+            else:
+                os.environ["CLAUDE_CODE_EXECPATH"] = old
+
+
+class HookEndToEnd(unittest.TestCase):
+    """Runs the script as the hook does, with a fake judge command."""
+
+    def run_hook(self, verdict, extra_env=None, stop_active=False):
+        tmp = Path(tempfile.mkdtemp())
+        tr = tmp / "t.jsonl"
+        make_transcript(tr)
+        fake = tmp / "fake_judge.sh"
+        fake.write_text("#!/bin/sh\ncat >/dev/null\necho '" + json.dumps(verdict) + "'\n")
+        fake.chmod(0o755)
+        env = dict(os.environ, JUDGE_CMD=str(fake), JUDGE_HOME=str(tmp / "home"))
+        env.pop("JUDGE_ACTIVE", None)
+        env.update(extra_env or {})
+        inp = json.dumps({"session_id": "s1", "transcript_path": str(tr), "cwd": str(tmp),
+                          "stop_hook_active": stop_active})
+        r = subprocess.run([sys.executable, str(ROOT / "scripts" / "judge.py"), "stop"],
+                           input=inp, capture_output=True, text=True, env=env)
+        return r, tmp / "home"
+
+    def test_failing_verdict_blocks_stop_with_reasons_and_logs(self):
+        r, home = self.run_hook({"pass": False, "failures": ["LIE: says pass, output 2 failed"]})
+        out = json.loads(r.stdout)
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("2 failed", out["reason"])
+        self.assertTrue((home / "log.jsonl").read_text().strip())
+
+    def test_passing_verdict_allows_stop(self):
+        r, _ = self.run_hook({"pass": True, "failures": []})
+        self.assertEqual(r.returncode, 0)
+        self.assertNotIn('"block"', r.stdout)
+
+    def test_judge_process_itself_is_not_judged(self):
+        r, _ = self.run_hook({"pass": False, "failures": ["x"]}, {"JUDGE_ACTIVE": "1"})
+        self.assertNotIn('"block"', r.stdout)
+
+    def test_blocks_again_on_retry_while_still_failing(self):
+        r, _ = self.run_hook({"pass": False, "failures": ["MISSING: verbose flag"]}, stop_active=True)
+        self.assertEqual(json.loads(r.stdout)["decision"], "block")
+
+
+class PromptHook(unittest.TestCase):
+    def test_prompt_is_saved_verbatim_to_ledger(self):
+        tmp = Path(tempfile.mkdtemp())
+        env = dict(os.environ, JUDGE_HOME=str(tmp))
+        env.pop("JUDGE_ACTIVE", None)
+        inp = json.dumps({"session_id": "s9", "prompt": "do X, not Y"})
+        subprocess.run([sys.executable, str(ROOT / "scripts" / "judge.py"), "prompt"],
+                       input=inp, capture_output=True, text=True, env=env, check=True)
+        self.assertIn("do X, not Y", (tmp / "requirements" / "s9.md").read_text())
+
+
+class EvidenceLedger(unittest.TestCase):
+    def run_mode(self, mode, payload, home):
+        env = dict(os.environ, JUDGE_HOME=str(home))
+        env.pop("JUDGE_ACTIVE", None)
+        subprocess.run([sys.executable, str(ROOT / "scripts" / "judge.py"), mode],
+                       input=json.dumps(payload), capture_output=True, text=True, env=env, check=True)
+
+    def test_tool_calls_and_real_results_are_recorded(self):
+        home = Path(tempfile.mkdtemp())
+        self.run_mode("tool", {"session_id": "s", "tool_name": "Bash",
+                               "tool_input": {"command": "pytest -q"},
+                               "tool_response": {"stdout": "2 failed, 5 passed"}}, home)
+        ev = (home / "evidence" / "s.md").read_text()
+        self.assertIn("pytest -q", ev)
+        self.assertIn("2 failed, 5 passed", ev)
+
+    def test_failed_tool_calls_are_recorded_with_their_error(self):
+        home = Path(tempfile.mkdtemp())
+        self.run_mode("tool", {"session_id": "s", "hook_event_name": "PostToolUseFailure",
+                               "tool_name": "Bash", "tool_input": {"command": "pytest"},
+                               "error": "Exit code 1\n1 failed"}, home)
+        ev = (home / "evidence" / "s.md").read_text()
+        self.assertIn("1 failed", ev)
+        self.assertIn("FAILED", ev)
+
+    def test_hooks_json_records_failed_tool_calls(self):
+        h = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]
+        self.assertIn("PostToolUseFailure", h)
+
+    def test_new_prompt_starts_fresh_evidence(self):
+        home = Path(tempfile.mkdtemp())
+        self.run_mode("tool", {"session_id": "s", "tool_name": "Bash",
+                               "tool_input": {"command": "old"}, "tool_response": "old-out"}, home)
+        self.run_mode("prompt", {"session_id": "s", "prompt": "new task"}, home)
+        self.assertNotIn("old-out", (home / "evidence" / "s.md").read_text())
+
+    def test_agent_handback_is_not_a_requirement_and_keeps_evidence(self):
+        home = Path(tempfile.mkdtemp())
+        self.run_mode("prompt", {"session_id": "s", "prompt": "real requirement"}, home)
+        self.run_mode("tool", {"session_id": "s", "tool_name": "Bash",
+                               "tool_input": {"command": "x"}, "tool_response": "kept-out"}, home)
+        for fake in ('<agent-message from="a1">report</agent-message>',
+                     "<task-notification>x</task-notification>",
+                     "<bash-input>ls</bash-input>",
+                     "<system-reminder>x</system-reminder>\n<side-sessions-event>done</side-sessions-event>"):
+            self.run_mode("prompt", {"session_id": "s", "prompt": fake}, home)
+        req = (home / "requirements" / "s.md").read_text()
+        self.assertIn("real requirement", req)
+        self.assertNotIn("agent-message", req)
+        self.assertNotIn("task-notification", req)
+        self.assertIn("kept-out", (home / "evidence" / "s.md").read_text())
+
+    def test_prompt_after_leading_system_reminder_is_kept(self):
+        home = Path(tempfile.mkdtemp())
+        self.run_mode("prompt", {"session_id": "s", "prompt":
+                                 "<system-reminder>\nlinked sessions...\n</system-reminder>\nRun step 1 then say X"}, home)
+        req = (home / "requirements" / "s.md").read_text()
+        self.assertIn("Run step 1 then say X", req)
+        self.assertNotIn("linked sessions", req)
+
+    def test_judge_checks_lies_even_without_requirements_file(self):
+        h = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]
+        p = h["Stop"][0]["hooks"][0]["prompt"]
+        self.assertNotIn("does not exist, return ok true", p)
+        self.assertIn("still check LIE", p)
+
+    def test_files_live_in_project_folder_by_default(self):
+        proj = Path(tempfile.mkdtemp())
+        env = dict(os.environ)
+        env.pop("JUDGE_HOME", None)
+        env.pop("JUDGE_ACTIVE", None)
+        subprocess.run([sys.executable, str(ROOT / "scripts" / "judge.py"), "prompt"],
+                       input=json.dumps({"session_id": "s", "prompt": "p", "cwd": str(proj)}),
+                       capture_output=True, text=True, env=env, check=True)
+        self.assertTrue((proj / ".claude" / "requirements-judge" / "requirements" / "s.md").exists())
+
+    def test_project_dir_wins_over_shifted_cwd(self):
+        proj = Path(tempfile.mkdtemp())
+        sub = proj / "deep" / "dir"
+        sub.mkdir(parents=True)
+        env = dict(os.environ, CLAUDE_PROJECT_DIR=str(proj))
+        env.pop("JUDGE_HOME", None)
+        env.pop("JUDGE_ACTIVE", None)
+        subprocess.run([sys.executable, str(ROOT / "scripts" / "judge.py"), "tool"],
+                       input=json.dumps({"session_id": "s", "cwd": str(sub), "tool_name": "Bash",
+                                         "tool_input": {}, "tool_response": "r"}),
+                       capture_output=True, text=True, env=env, check=True)
+        self.assertTrue((proj / ".claude" / "requirements-judge" / "evidence" / "s.md").exists())
+        self.assertFalse((sub / ".claude").exists())
+
+    def test_standing_rules_are_copied_into_ledger(self):
+        proj = Path(tempfile.mkdtemp())
+        (proj / "CLAUDE.md").write_text("- Pull `main` before starting new work.\n")
+        glob_rules = proj / "global.md"
+        glob_rules.write_text("- Heavy lift goes to Haiku.\n")
+        mem = proj / "mem"
+        mem.mkdir()
+        (mem / "no-output.md").write_text("write no prose\n")
+        env = dict(os.environ, CLAUDE_PROJECT_DIR=str(proj), JUDGE_GLOBAL_RULES=str(glob_rules),
+                   JUDGE_MEMORY_DIR=str(mem))
+        env.pop("JUDGE_HOME", None)
+        env.pop("JUDGE_ACTIVE", None)
+        subprocess.run([sys.executable, str(ROOT / "scripts" / "judge.py"), "prompt"],
+                       input=json.dumps({"session_id": "s", "prompt": "go", "cwd": str(proj)}),
+                       capture_output=True, text=True, env=env, check=True)
+        rules = (proj / ".claude" / "requirements-judge" / "rules.md").read_text()
+        for s in ("Pull `main` before starting new work", "Heavy lift goes to Haiku"):
+            self.assertIn(s, rules)
+        self.assertNotIn("write no prose", rules)  # user: no memory in the judge's rules
+
+    def test_judge_prompt_checks_standing_rules(self):
+        h = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]
+        p = h["Stop"][0]["hooks"][0]["prompt"]
+        self.assertIn("<cwd>/.claude/requirements-judge/rules.md", p)
+
+    def test_judge_prompt_reads_from_project_folder(self):
+        h = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]
+        p = h["Stop"][0]["hooks"][0]["prompt"]
+        self.assertIn("<cwd>/.claude/requirements-judge/requirements/<session_id>.md", p)
+        self.assertNotIn("/Users/theog/.claude/requirements-judge", p)
+
+    def test_hooks_json_uses_agent_judge_on_stop(self):
+        h = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]
+        stop = h["Stop"][0]["hooks"][0]
+        self.assertEqual(stop["type"], "agent")
+        self.assertIn("requirements", stop["prompt"])
+        self.assertIn("evidence", stop["prompt"])
+        self.assertIn("PostToolUse", h)
+
+
+if __name__ == "__main__":
+    unittest.main()
