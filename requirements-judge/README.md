@@ -24,7 +24,8 @@ Ledgers live in `<project>/.claude/requirements-judge/` (self-gitignored).
 ## Install
 
 ```
-/plugin install requirements-judge --marketplace DrunkkToys/claude-grounded
+/plugin marketplace add DrunkkToys/claude-grounded
+/plugin install requirements-judge@theog-local
 ```
 
 Restart Claude Code after installing or updating.

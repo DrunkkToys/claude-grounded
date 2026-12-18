@@ -261,6 +261,13 @@ class EvidenceLedger(unittest.TestCase):
         self.assertIn("evidence", stop["prompt"])
         self.assertIn("PostToolUse", h)
 
+    def test_marketplace_docs_match_published_names(self):
+        market = json.loads((ROOT.parent / ".claude-plugin" / "marketplace.json").read_text())
+        self.assertIn("CLAUDE.md rules", market["plugins"][0]["description"])
+        readme = (ROOT / "README.md").read_text()
+        self.assertIn("/plugin marketplace add DrunkkToys/claude-grounded", readme)
+        self.assertIn(f"/plugin install requirements-judge@{market['name']}", readme)
+
 
 if __name__ == "__main__":
     unittest.main()
