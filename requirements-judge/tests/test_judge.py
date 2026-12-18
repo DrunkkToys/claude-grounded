@@ -270,6 +270,19 @@ class EvidenceLedger(unittest.TestCase):
         self.assertIn("/plugin marketplace add DrunkkToys/claude-grounded", readme)
         self.assertIn(f"/plugin install {plugin['name']}@{market['name']}", readme)
 
+    def test_subagent_calls_are_labelled(self):
+        home = Path(tempfile.mkdtemp())
+        self.run_mode("tool", {"session_id": "s", "agent_id": "a1", "agent_type": "haiku-worker",
+                               "tool_name": "Bash", "tool_input": {"command": "git push"},
+                               "tool_response": {"stdout": "ok"}}, home)
+        ev = (home / "evidence" / "s.md").read_text()
+        self.assertIn("SUBAGENT haiku-worker (a1) CALL Bash", ev)
+
+    def test_judge_runs_once_per_stop(self):
+        stop = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]["Stop"][0]["hooks"][0]["prompt"]
+        self.assertIn("stop_hook_active", stop)
+        self.assertIn("SUBAGENT", stop)
+
 
 if __name__ == "__main__":
     unittest.main()

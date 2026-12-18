@@ -1,6 +1,6 @@
 {
   "name": "requirements-judge",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "description": "Independent judge checks every turn against the user's verbatim requirements and CLAUDE.md rules; refuses to stop on lies, missing work, unrequested designs, or broken rules.",
   "keywords": [
     "judge",

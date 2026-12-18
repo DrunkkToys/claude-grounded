@@ -215,8 +215,9 @@ def on_tool(inp):
     resp = inp.get("error") if failed else inp.get("tool_response")
     resp = resp if isinstance(resp, str) else json.dumps(resp)
     label = "RESULT (FAILED)" if failed else "RESULT"
+    who = f"SUBAGENT {inp.get('agent_type') or 'agent'} ({inp['agent_id']}) " if inp.get("agent_id") else ""
     with open(ev / f"{sid}.md", "a") as f:
-        f.write(f"\nCALL {inp.get('tool_name')}: {json.dumps(inp.get('tool_input'))[:4000]}\n"
+        f.write(f"\n{who}CALL {inp.get('tool_name')}: {json.dumps(inp.get('tool_input'))[:4000]}\n"
                 f"{label}: {resp[:6000]}\n")
 
 
