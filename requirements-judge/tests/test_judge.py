@@ -283,6 +283,11 @@ class EvidenceLedger(unittest.TestCase):
         self.assertIn("stop_hook_active", stop)
         self.assertIn("SUBAGENT", stop)
 
+    def test_top_readme_has_install_and_keywords(self):
+        top = (ROOT.parent / "README.md").read_text()
+        self.assertIn("/plugin marketplace add DrunkkToys/claude-grounded", top)
+        self.assertIn("Claude Code plugin", top)
+
 
 if __name__ == "__main__":
     unittest.main()
