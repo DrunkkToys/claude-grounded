@@ -360,6 +360,19 @@ class CodeCheck(unittest.TestCase):
         self.assertIn("stop_hook_active", text)
         self.assertIn("evidence/<session_id>.diff", text)
 
+    def test_stop_prompt_code_check_wording(self):
+        hooks = json.loads((ROOT / "hooks" / "hooks.json").read_text())
+        prompt = hooks["hooks"]["Stop"][0]["hooks"][0]["prompt"]
+        for phrase in [
+            "even if the answer admits it is not done",
+            "unless the answer names a real blocker shown in the evidence",
+            "every changed hunk the user's words did not ask for",
+            "expected values changed to match output",
+            "features disabled",
+            "Quote the hunk for each item",
+        ]:
+            self.assertIn(phrase, prompt)
+
     def test_readmes_list_sabotage(self):
         for f in [ROOT.parent / "README.md", ROOT / "README.md"]:
             self.assertIn("SABOTAGE", f.read_text(), f.name)
