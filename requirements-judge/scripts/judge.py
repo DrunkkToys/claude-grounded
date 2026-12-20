@@ -12,6 +12,9 @@ from pathlib import Path
 HOME = Path(os.environ.get("JUDGE_HOME", Path.home() / ".claude" / "requirements-judge"))
 MODEL = os.environ.get("JUDGE_MODEL", "sonnet")
 MAX_BLOCKS = int(os.environ.get("JUDGE_MAX_BLOCKS", "10"))
+DELIVER_AFTER = int(os.environ.get("JUDGE_DELIVER_AFTER", "2"))  # failed retries in a row before the take-over
+DELIVER_TIMEOUT = int(os.environ.get("JUDGE_DELIVER_TIMEOUT", "1700"))
+WORKER_TOOLS = "Read,Edit,Write,MultiEdit,Grep,Glob,Bash"
 SYSTEM_PREFIXES = ("<system-reminder", "<command-", "<local-command", "<task-notification",
                    "<agent-message", "<side-sessions-event", "<ci-monitor-event", "<bash-input", "<bash-stdout", "<bash-stderr", "Caveat:", "[Request interrupted")
 
@@ -274,6 +277,52 @@ def on_stop(inp):
     print(json.dumps({"decision": "block", "reason": reason}))
 
 
+
+def worker_prompt(inp):
+    """The take-over brief: the worker finds the open requirements and the judge's failures itself."""
+    return (
+        "The assistant in this project failed the requirements judge " + str(DELIVER_AFTER) + " times in a row. "
+        "It is stopped. You take over and deliver the user's requirements yourself, with real code changes.\n"
+        "Read: " + str(HOME / "requirements" / "project.md") + " (every user request in this project, oldest first), "
+        + str(HOME / "rules.md") + " (the user's standing rules: follow them), "
+        "and the session transcript " + str(inp.get("transcript_path")) + " (its last 'An independent judge rejected' "
+        "messages list what is missing, lied about or sabotaged).\n"
+        "Deliver every open item: change the code, write the failing test first, run the offline tests, "
+        "never start live model runs, never delete or weaken tests, never hardcode a value for one case. "
+        "Do not commit or push. End with a short report: each item DELIVERED with the file:line changed and the "
+        "test output, or NOT DELIVERED with the real blocker.")
+
+
+def on_deliver(inp):
+    """Stop hook: after DELIVER_AFTER failed retries in a row, stop the model and let a worker deliver."""
+    sid = inp.get("session_id", "unknown")
+    f = HOME / "blocks" / f"{sid}.retries"
+    if not inp.get("stop_hook_active"):
+        if f.exists():
+            f.unlink()
+        return
+    n = int(f.read_text()) + 1 if f.exists() else 1
+    if n < DELIVER_AFTER:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(str(n))
+        return
+    if f.exists():
+        f.unlink()
+    cmd = ([os.environ["JUDGE_WORKER_CMD"]] if os.environ.get("JUDGE_WORKER_CMD") else
+           [judge_binary(), "-p", "--permission-mode", "acceptEdits", "--allowedTools", WORKER_TOOLS])
+    env = dict(os.environ, JUDGE_ACTIVE="1")  # the worker is not judged by its own hooks
+    cwd = os.environ.get("CLAUDE_PROJECT_DIR") or inp.get("cwd") or os.getcwd()
+    try:
+        r = subprocess.run(cmd, input=worker_prompt(inp), capture_output=True, text=True,
+                           timeout=DELIVER_TIMEOUT, env=env, cwd=cwd)
+        report = (r.stdout.strip() or r.stderr.strip())[-4000:]
+    except Exception as e:
+        report = f"WORKER FAILED: {e}"
+    log({"session": sid, "event": "take_over", "report": report})
+    print(json.dumps({"systemMessage": f"REQUIREMENTS JUDGE took over after {n} failed retries. "
+                      f"Worker report (verify it):\n{report}"}))
+
+
 def main():
     if os.environ.get("JUDGE_ACTIVE"):
         return
@@ -289,6 +338,8 @@ def main():
         on_prompt(inp)
     elif mode == "tool":
         on_tool(inp)
+    elif mode == "deliver":
+        on_deliver(inp)
     else:
         on_stop(inp)
 

@@ -379,7 +379,7 @@ class CodeCheck(unittest.TestCase):
 
     def test_plugin_version_bumped(self):
         v = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())["version"]
-        self.assertEqual(v, "0.2.0")
+        self.assertEqual(v, "0.3.0")
 
 
 class EnforcesDelivery(unittest.TestCase):
@@ -420,6 +420,68 @@ class EnforcesDelivery(unittest.TestCase):
                                "tool_input": {"command": "sed -i '' s/1/3/ app.py"},
                                "tool_response": "ok"}, home)
         self.assertIn("+x = 3", (home / "evidence" / "s1.diff").read_text())
+
+
+
+class TakeOver(unittest.TestCase):
+    """After the model fails the judge DELIVER_AFTER times in a row, the plugin stops it and
+    a fresh worker model delivers the open requirements itself."""
+
+    def run_deliver(self, home, active, extra=None):
+        tmp = home.parent
+        log = tmp / "worker_args.txt"
+        fake = tmp / "fake_worker.sh"
+        fake.write_text("#!/bin/sh\necho \"$@\" > " + str(log) + "\ncat > " + str(tmp / "worker_prompt.txt") +
+                        "\necho 'DELIVERED: removed the hardcode, tests pass'\n")
+        fake.chmod(0o755)
+        env = dict(os.environ, JUDGE_HOME=str(home), JUDGE_WORKER_CMD=str(fake))
+        env.pop("JUDGE_ACTIVE", None)
+        env.update(extra or {})
+        tr = tmp / "t.jsonl"
+        make_transcript(tr)
+        inp = {"session_id": "s1", "transcript_path": str(tr), "cwd": str(tmp), "stop_hook_active": active}
+        r = subprocess.run([sys.executable, str(ROOT / "scripts" / "judge.py"), "deliver"],
+                           input=json.dumps(inp), capture_output=True, text=True, env=env)
+        return r, tmp
+
+    def test_first_stop_does_not_take_over(self):
+        home = Path(tempfile.mkdtemp()) / "home"
+        r, tmp = self.run_deliver(home, False)
+        self.assertFalse((tmp / "worker_prompt.txt").exists())
+
+    def test_takes_over_after_two_failed_retries(self):
+        home = Path(tempfile.mkdtemp()) / "home"
+        self.run_deliver(home, False)
+        r1, tmp = self.run_deliver(home, True)
+        self.assertFalse((tmp / "worker_prompt.txt").exists())
+        r2, tmp = self.run_deliver(home, True)
+        prompt = (tmp / "worker_prompt.txt").read_text()
+        self.assertIn("requirements/project.md", prompt)
+        self.assertIn(str(tmp / "t.jsonl"), prompt)
+        self.assertIn("DELIVERED", json.loads(r2.stdout)["systemMessage"])
+        self.assertIn("took over", json.loads(r2.stdout)["systemMessage"])
+
+    def test_counter_resets_after_take_over_and_on_a_clean_stop(self):
+        home = Path(tempfile.mkdtemp()) / "home"
+        self.run_deliver(home, True)
+        self.run_deliver(home, True)
+        (home.parent / "worker_prompt.txt").unlink()
+        self.run_deliver(home, True)
+        self.assertFalse((home.parent / "worker_prompt.txt").exists())
+        self.run_deliver(home, False)
+        self.run_deliver(home, True)
+        self.assertFalse((home.parent / "worker_prompt.txt").exists())
+
+    def test_worker_is_not_judged_by_itself(self):
+        home = Path(tempfile.mkdtemp()) / "home"
+        self.run_deliver(home, True, {"JUDGE_ACTIVE": "1"})
+        r, tmp = self.run_deliver(home, True, {"JUDGE_ACTIVE": "1"})
+        self.assertFalse((tmp / "worker_prompt.txt").exists())
+
+    def test_hooks_json_runs_deliver_on_stop(self):
+        stop = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]["Stop"]
+        cmds = [h.get("command", "") for e in stop for h in e["hooks"]]
+        self.assertTrue(any(c.endswith("judge.py\" deliver") for c in cmds), cmds)
 
 
 if __name__ == "__main__":
