@@ -262,6 +262,8 @@ class EvidenceLedger(unittest.TestCase):
         self.assertIn("PostToolUse", h)
 
     def test_marketplace_docs_match_published_names(self):
+        if not (ROOT.parent / ".claude-plugin" / "marketplace.json").exists():
+            self.skipTest("repo file not present in installed copy")
         market = json.loads((ROOT.parent / ".claude-plugin" / "marketplace.json").read_text())
         plugin = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())
         entry = next(p for p in market["plugins"] if p["name"] == plugin["name"])
@@ -284,6 +286,8 @@ class EvidenceLedger(unittest.TestCase):
         self.assertIn("SUBAGENT", stop)
 
     def test_top_readme_has_install_and_keywords(self):
+        if not (ROOT.parent / "README.md").exists():
+            self.skipTest("repo file not present in installed copy")
         top = (ROOT.parent / "README.md").read_text()
         self.assertIn("/plugin marketplace add DrunkkToys/claude-grounded", top)
         self.assertIn("Claude Code plugin", top)
