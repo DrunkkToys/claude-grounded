@@ -95,14 +95,20 @@ def final_answer(rows):
     return ""
 
 
-def repo_diff(cwd, cap=40000):
+def repo_diff(cwd, base=None, cap=200000):
+    """Full code change since `base` (a commit sha, default HEAD), committed changes included."""
     def git(*a):
         try:
             return subprocess.run(["git", "-C", cwd, *a], capture_output=True, text=True, timeout=30).stdout
         except Exception:
             return ""
-    s = git("status", "--short") + "\n" + git("diff", "HEAD")
-    return s[:cap]
+    if git("rev-parse", "--is-inside-work-tree").strip() != "true":
+        return ""
+    base = base or "HEAD"
+    s = git("status", "--short") + "\n" + git("diff", "--stat", base) + "\n" + git("diff", base)
+    if len(s) > cap:
+        return s[:cap] + "\nDIFF TRUNCATED: read the changed files listed below\n"
+    return s
 
 
 def build_prompt(reqs, evidence, answer, diff):
@@ -204,6 +210,12 @@ def on_prompt(inp):
     ev = HOME / "evidence"
     ev.mkdir(parents=True, exist_ok=True)
     (ev / f"{sid}.md").write_text(f"# Evidence for prompt at {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+    cwd = inp.get("cwd") or os.getcwd()
+    try:
+        head = subprocess.run(["git", "-C", cwd, "rev-parse", "HEAD"], capture_output=True, text=True, timeout=30).stdout.strip()
+    except Exception:
+        head = ""
+    (ev / f"{sid}.head").write_text(head)  # turn-start baseline for the code diff ("" outside git)
 
 
 def on_tool(inp):
@@ -219,6 +231,11 @@ def on_tool(inp):
     with open(ev / f"{sid}.md", "a") as f:
         f.write(f"\n{who}CALL {inp.get('tool_name')}: {json.dumps(inp.get('tool_input'))[:4000]}\n"
                 f"{label}: {resp[:6000]}\n")
+    if inp.get("tool_name") in ("Edit", "Write", "MultiEdit", "NotebookEdit") and not failed:
+        head_file = ev / f"{sid}.head"
+        base = head_file.read_text().strip() if head_file.exists() else ""
+        cwd = inp.get("cwd") or os.getcwd()
+        (ev / f"{sid}.diff").write_text(repo_diff(cwd, base=base or None))  # the code the Stop judge checks
 
 
 def on_stop(inp):

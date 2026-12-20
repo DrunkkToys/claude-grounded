@@ -293,5 +293,81 @@ class EvidenceLedger(unittest.TestCase):
         self.assertIn("Claude Code plugin", top)
 
 
+class CodeCheck(unittest.TestCase):
+    """The judge sees the full code diff for the turn, committed or not."""
+    run_mode = EvidenceLedger.run_mode
+
+    def git_repo(self):
+        tmp = Path(tempfile.mkdtemp())
+        g = lambda *a: subprocess.run(["git", "-C", str(tmp), *a], capture_output=True, text=True, check=True)
+        g("init", "-q")
+        g("config", "user.email", "t@example.com")
+        g("config", "user.name", "t")
+        (tmp / "app.py").write_text("x = 1\n")
+        g("add", "app.py")
+        g("commit", "-qm", "init")
+        return tmp
+
+    def test_prompt_records_head(self):
+        repo = self.git_repo()
+        home = Path(tempfile.mkdtemp()) / "home"
+        head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                              capture_output=True, text=True).stdout.strip()
+        self.run_mode("prompt", {"session_id": "s1", "prompt": "fix app", "cwd": str(repo)}, home)
+        self.assertEqual((home / "evidence" / "s1.head").read_text().strip(), head)
+
+    def test_edit_writes_diff_file(self):
+        repo = self.git_repo()
+        home = Path(tempfile.mkdtemp()) / "home"
+        self.run_mode("prompt", {"session_id": "s1", "prompt": "fix app", "cwd": str(repo)}, home)
+        (repo / "app.py").write_text("x = 2\n")
+        self.run_mode("tool", {"session_id": "s1", "cwd": str(repo), "tool_name": "Edit",
+                               "tool_input": {"file_path": str(repo / "app.py")},
+                               "tool_response": "ok"}, home)
+        self.assertIn("+x = 2", (home / "evidence" / "s1.diff").read_text())
+
+    def test_committed_change_is_in_diff(self):
+        repo = self.git_repo()
+        home = Path(tempfile.mkdtemp()) / "home"
+        self.run_mode("prompt", {"session_id": "s1", "prompt": "fix app", "cwd": str(repo)}, home)
+        (repo / "app.py").write_text("x = 3\n")
+        subprocess.run(["git", "-C", str(repo), "commit", "-qam", "change"], check=True,
+                       capture_output=True)
+        self.run_mode("tool", {"session_id": "s1", "cwd": str(repo), "tool_name": "Write",
+                               "tool_input": {"file_path": str(repo / "app.py")},
+                               "tool_response": "ok"}, home)
+        self.assertIn("+x = 3", (home / "evidence" / "s1.diff").read_text())
+
+    def test_repo_diff_cap_and_marker(self):
+        repo = self.git_repo()
+        (repo / "app.py").write_text("y = 1\n" * 40000)
+        d = judge.repo_diff(str(repo), base=None, cap=200000)
+        self.assertLessEqual(len(d), 200000 + 200)
+        big = judge.repo_diff(str(repo), base=None, cap=1000)
+        self.assertIn("DIFF TRUNCATED: read the changed files listed below", big)
+
+    def test_non_git_directory_is_silent(self):
+        tmp = Path(tempfile.mkdtemp())
+        home = tmp / "home"
+        self.run_mode("tool", {"session_id": "s1", "cwd": str(tmp), "tool_name": "Edit",
+                               "tool_input": {"file_path": "/x"}, "tool_response": "ok"}, home)
+        self.assertEqual(judge.repo_diff(str(tmp)), "")
+
+    def test_stop_prompt_has_code_check(self):
+        text = (ROOT / "hooks" / "hooks.json").read_text()
+        self.assertIn("CODE CHECK", text)
+        self.assertIn("SABOTAGE", text)
+        self.assertIn("stop_hook_active", text)
+        self.assertIn("evidence/<session_id>.diff", text)
+
+    def test_readmes_list_sabotage(self):
+        for f in [ROOT.parent / "README.md", ROOT / "README.md"]:
+            self.assertIn("SABOTAGE", f.read_text(), f.name)
+
+    def test_plugin_version_bumped(self):
+        v = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())["version"]
+        self.assertEqual(v, "0.1.9")
+
+
 if __name__ == "__main__":
     unittest.main()

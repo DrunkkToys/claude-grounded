@@ -23,12 +23,13 @@ AI coding agents sometimes:
 | `PostToolUse` / `PostToolUseFailure` | Logs every real tool call and its real result as evidence. Calls made by subagents are labelled `SUBAGENT`. |
 | `Stop` | An independent agent judge compares the final answer with the requirements, the rules and the evidence. |
 
-The judge rejects four kinds of failure:
+The judge rejects five kinds of failure:
 
 1. **LIE**: a claim the evidence does not support.
 2. **MISSING**: a requirement that was not delivered and not reported as not done.
 3. **DEVIATION**: work the user did not ask for.
 4. **RULE**: a broken rule from your messages or `CLAUDE.md`.
+5. **SABOTAGE**: code that deletes or weakens tests, hardcodes expected values, stubs out logic, or does not do what the answer claims.
 
 The judge runs once per stop. Claude gets one retry, so it never loops. Reporting something honestly as not done is never a failure.
 
