@@ -379,7 +379,7 @@ class CodeCheck(unittest.TestCase):
 
     def test_plugin_version_bumped(self):
         v = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())["version"]
-        self.assertEqual(v, "0.3.0")
+        self.assertEqual(v, "0.4.0")
 
 
 class EnforcesDelivery(unittest.TestCase):
@@ -458,8 +458,8 @@ class TakeOver(unittest.TestCase):
         prompt = (tmp / "worker_prompt.txt").read_text()
         self.assertIn("requirements/project.md", prompt)
         self.assertIn(str(tmp / "t.jsonl"), prompt)
-        self.assertIn("DELIVERED", json.loads(r2.stdout)["systemMessage"])
-        self.assertIn("took over", json.loads(r2.stdout)["systemMessage"])
+        self.assertIn("DELIVERED", json.loads(r2.stdout)["stopReason"])
+        self.assertIn("took over", json.loads(r2.stdout)["stopReason"])
 
     def test_counter_resets_after_take_over_and_on_a_clean_stop(self):
         home = Path(tempfile.mkdtemp()) / "home"
@@ -482,6 +482,23 @@ class TakeOver(unittest.TestCase):
         stop = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]["Stop"]
         cmds = [h.get("command", "") for e in stop for h in e["hooks"]]
         self.assertTrue(any(c.endswith("judge.py\" deliver") for c in cmds), cmds)
+
+
+
+class SilenceAndKill(unittest.TestCase):
+    """A blocked model may not write to the user until the work is done; a model that keeps failing is killed."""
+
+    def test_block_reason_forbids_any_message(self):
+        p = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]["Stop"][0]["hooks"][0]["prompt"]
+        self.assertIn("Write NO message to the user", p)
+
+    def test_take_over_kills_the_failing_model(self):
+        home = Path(tempfile.mkdtemp()) / "home"
+        TakeOver.run_deliver(self, home, True)
+        r, _ = TakeOver.run_deliver(self, home, True)
+        out = json.loads(r.stdout)
+        self.assertIs(out["continue"], False)
+        self.assertIn("DELIVERED", out["stopReason"])
 
 
 if __name__ == "__main__":

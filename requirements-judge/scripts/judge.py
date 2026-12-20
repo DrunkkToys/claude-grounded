@@ -319,8 +319,9 @@ def on_deliver(inp):
     except Exception as e:
         report = f"WORKER FAILED: {e}"
     log({"session": sid, "event": "take_over", "report": report})
-    print(json.dumps({"systemMessage": f"REQUIREMENTS JUDGE took over after {n} failed retries. "
-                      f"Worker report (verify it):\n{report}"}))
+    print(json.dumps({"continue": False,  # the failing model is killed: it may not answer
+                      "stopReason": f"REQUIREMENTS JUDGE killed the model after {n} failed retries and took over. "
+                                    f"Worker report (verify it):\n{report}"}))
 
 
 def main():
