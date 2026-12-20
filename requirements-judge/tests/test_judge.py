@@ -379,7 +379,47 @@ class CodeCheck(unittest.TestCase):
 
     def test_plugin_version_bumped(self):
         v = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())["version"]
-        self.assertEqual(v, "0.1.9")
+        self.assertEqual(v, "0.2.0")
+
+
+class EnforcesDelivery(unittest.TestCase):
+    """A retry is judged like the first stop; an admission is not delivery; requests outlive the session."""
+    run_mode = EvidenceLedger.run_mode
+    git_repo = CodeCheck.git_repo
+
+    def stop_prompt(self):
+        return json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]["Stop"][0]["hooks"][0]["prompt"]
+
+    def test_retry_is_not_auto_passed(self):
+        self.assertNotIn("return ok immediately", self.stop_prompt())
+        self.assertIn("stop_hook_active true means a retry", self.stop_prompt())
+
+    def test_admission_is_not_delivery(self):
+        p = self.stop_prompt()
+        self.assertNotIn("honestly reporting something as not done, is NOT a failure", p)
+        self.assertIn("Saying it is not done never passes", p)
+
+    def test_requests_from_earlier_sessions_are_read(self):
+        self.assertIn("requirements/project.md", self.stop_prompt())
+
+    def test_prompt_goes_to_project_ledger_too(self):
+        home = Path(tempfile.mkdtemp()) / "home"
+        self.run_mode("prompt", {"session_id": "s1", "prompt": "remove the hardcode"}, home)
+        self.run_mode("prompt", {"session_id": "s2", "prompt": "fix the bug"}, home)
+        led = (home / "requirements" / "project.md").read_text()
+        self.assertIn("remove the hardcode", led)
+        self.assertIn("fix the bug", led)
+        self.assertIn("session s1", led)
+
+    def test_bash_edit_updates_diff(self):
+        repo = self.git_repo()
+        home = Path(tempfile.mkdtemp()) / "home"
+        self.run_mode("prompt", {"session_id": "s1", "prompt": "fix app", "cwd": str(repo)}, home)
+        (repo / "app.py").write_text("x = 3\n")
+        self.run_mode("tool", {"session_id": "s1", "cwd": str(repo), "tool_name": "Bash",
+                               "tool_input": {"command": "sed -i '' s/1/3/ app.py"},
+                               "tool_response": "ok"}, home)
+        self.assertIn("+x = 3", (home / "evidence" / "s1.diff").read_text())
 
 
 if __name__ == "__main__":

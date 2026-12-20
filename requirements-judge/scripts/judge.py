@@ -204,6 +204,8 @@ def on_prompt(inp):
     d.mkdir(parents=True, exist_ok=True)
     with open(d / f"{sid}.md", "a") as f:
         f.write(f"\n## {time.strftime('%Y-%m-%d %H:%M:%S')}\n{inp.get('prompt', '')}\n")
+    with open(d / "project.md", "a") as f:  # every session's requests: they stay in force across sessions
+        f.write(f"\n## {time.strftime('%Y-%m-%d %H:%M:%S')} session {sid}\n{inp.get('prompt', '')}\n")
     c = _counter(sid)
     if c.exists():
         c.unlink()
@@ -231,7 +233,7 @@ def on_tool(inp):
     with open(ev / f"{sid}.md", "a") as f:
         f.write(f"\n{who}CALL {inp.get('tool_name')}: {json.dumps(inp.get('tool_input'))[:4000]}\n"
                 f"{label}: {resp[:6000]}\n")
-    if inp.get("tool_name") in ("Edit", "Write", "MultiEdit", "NotebookEdit") and not failed:
+    if not failed:  # any tool can change code (Edit, Bash sed, a subagent): refresh the diff after each call
         head_file = ev / f"{sid}.head"
         base = head_file.read_text().strip() if head_file.exists() else ""
         cwd = inp.get("cwd") or os.getcwd()
