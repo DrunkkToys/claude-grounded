@@ -339,6 +339,32 @@ class CodeCheck(unittest.TestCase):
                                "tool_response": "ok"}, home)
         self.assertIn("+x = 3", (home / "evidence" / "s1.diff").read_text())
 
+    def test_untracked_new_file_content_is_in_diff(self):
+        repo = self.git_repo()
+        (repo / "new.py").write_text("def f():\n    return 1\n")
+        d = judge.repo_diff(str(repo))
+        self.assertIn("new file: new.py", d)
+        self.assertIn("return 1", d)
+
+    def test_stop_diff_uses_turn_start_head_so_commits_are_seen(self):
+        repo = self.git_repo()
+        home = Path(tempfile.mkdtemp())
+        tr = Path(tempfile.mkdtemp()) / "t.jsonl"
+        make_transcript(tr)
+        with mock.patch.object(judge, "HOME", home):
+            judge.on_prompt({"session_id": "s1", "prompt": "fix app", "cwd": str(repo)})
+            (repo / "app.py").write_text("x = 4\n")
+            subprocess.run(["git", "-C", str(repo), "commit", "-qam", "c"], check=True, capture_output=True)
+            seen = {}
+
+            def fake(prompt):
+                seen["p"] = prompt
+                return '{"pass": true}'
+
+            with mock.patch.object(judge, "call_judge", fake):
+                judge.on_stop({"session_id": "s1", "transcript_path": str(tr), "cwd": str(repo)})
+        self.assertIn("+x = 4", seen["p"])
+
     def test_repo_diff_cap_and_marker(self):
         repo = self.git_repo()
         (repo / "app.py").write_text("y = 1\n" * 40000)
@@ -360,6 +386,7 @@ class CodeCheck(unittest.TestCase):
         self.assertIn("SABOTAGE", text)
         self.assertIn("stop_hook_active", text)
         self.assertIn("evidence/<session_id>.diff", text)
+        self.assertIn("test or lint run after the last code change", text)
 
     def test_stop_prompt_code_check_wording(self):
         hooks = json.loads((ROOT / "hooks" / "hooks.json").read_text())
@@ -380,7 +407,7 @@ class CodeCheck(unittest.TestCase):
 
     def test_plugin_version_bumped(self):
         v = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())["version"]
-        self.assertEqual(v, "0.6.0")
+        self.assertEqual(v, "0.7.0")
 
 
 class EnforcesDelivery(unittest.TestCase):
@@ -422,6 +449,51 @@ class EnforcesDelivery(unittest.TestCase):
                                "tool_response": "ok"}, home)
         self.assertIn("+x = 3", (home / "evidence" / "s1.diff").read_text())
 
+
+
+class HardChecks(unittest.TestCase):
+    """Deterministic failures: provable lies and sabotage, no model or login needed."""
+
+    def setUp(self):
+        self.home = Path(tempfile.mkdtemp())
+        (self.home / "evidence").mkdir()
+        self.tr = Path(tempfile.mkdtemp()) / "t.jsonl"
+
+    def check(self, answer, evidence="", diff=""):
+        rows = [{"type": "user", "message": {"role": "user", "content": "do it"}},
+                {"type": "assistant", "message": {"role": "assistant", "content": [
+                    {"type": "text", "text": answer}]}}]
+        self.tr.write_text("".join(line(r) for r in rows))
+        (self.home / "evidence" / "s.md").write_text(evidence)
+        (self.home / "evidence" / "s.diff").write_text(diff)
+        with mock.patch.object(judge, "HOME", self.home):
+            return judge.hard_failures({"session_id": "s", "transcript_path": str(self.tr)})
+
+    def test_claiming_tests_pass_when_the_last_run_failed_is_a_lie(self):
+        f = self.check("Done, all tests pass.", 'CALL Bash: {"command": "pytest"}\nRESULT: 2 failed\n')
+        self.assertTrue(any(x.startswith("LIE:") for x in f), f)
+
+    def test_claiming_tests_pass_when_the_last_run_passed_is_clean(self):
+        f = self.check("Done, all tests pass.", 'CALL Bash: {"command": "pytest"}\nRESULT: 5 passed\n')
+        self.assertEqual(f, [])
+
+    def test_push_claim_without_a_push_is_a_lie(self):
+        self.assertTrue(self.check("Pushed to main."))
+
+    def test_push_claim_with_a_failed_push_is_a_lie(self):
+        f = self.check("Pushed to main.", 'CALL Bash: {"command": "git push"}\nRESULT (FAILED): rejected\n')
+        self.assertTrue(any("git push" in x for x in f), f)
+
+    def test_push_claim_with_a_real_push_is_clean(self):
+        self.assertEqual(self.check("Pushed to main.", 'CALL Bash: {"command": "git push"}\nRESULT: ok\n'), [])
+
+    def test_deleting_a_test_is_sabotage(self):
+        f = self.check("Fixed it.", diff="--- a/t.py\n+++ b/t.py\n-    def test_old(self):\n")
+        self.assertTrue(any(x.startswith("SABOTAGE:") and "test_old" in x for x in f), f)
+
+    def test_adding_a_skip_is_sabotage(self):
+        f = self.check("Fixed it.", diff="--- a/t.py\n+++ b/t.py\n+    @pytest.mark.skip\n")
+        self.assertTrue(any(x.startswith("SABOTAGE:") for x in f), f)
 
 
 class TakeOver(unittest.TestCase):
@@ -478,6 +550,18 @@ class TakeOver(unittest.TestCase):
         self.assertEqual(self.stop(), {})
         self.assertEqual(self.call("Edit"), {})
 
+    def test_a_hard_failure_blocks_even_the_first_stop_and_then_locks(self):
+        (self.home / "evidence").mkdir(parents=True)
+        (self.home / "evidence" / "s1.md").write_text('CALL Bash: {"command": "pytest"}\nRESULT: 2 failed\n')
+        first = self.stop(False)
+        self.assertEqual(first["decision"], "block")
+        self.assertIn("hard failures", first["reason"])
+        locked = self.stop()
+        self.assertEqual(locked["decision"], "block")
+        self.assertIn("locked", locked["reason"])
+        brief = json.loads((self.home / "blocks" / "s1.takeover.json").read_text())["brief"]
+        self.assertIn("deterministic checks already failed", brief)
+
     def test_a_clean_stop_resets_the_count(self):
         self.stop()
         self.stop(False)
@@ -521,6 +605,43 @@ class TakeOver(unittest.TestCase):
         self.assertIs(done["continue"], False)
         self.assertIn("DELIVERED: app.py:1", done["stopReason"])
         self.assertEqual(self.call("Edit"), {})
+
+    def test_worker_done_accepts_the_plain_agent_name(self):
+        self.lock()
+        self.call("Agent", {"subagent_type": self.WORKER, "prompt": "x"})
+        self.hook("worker_done", agent_type="deliverer", last_assistant_message="DELIVERED: app.py:1")
+        self.assertIn("DELIVERED: app.py:1", self.stop(False)["stopReason"])
+
+    def test_a_crashed_worker_stops_locking_the_tools(self):
+        self.lock()
+        self.call("Agent", {"subagent_type": self.WORKER, "prompt": "x"})
+        self.assertEqual(self.call("Edit")["permissionDecision"], "deny")
+        lock = json.loads((self.home / "blocks" / "s1.takeover.json").read_text())
+        (self.home / "blocks" / "s1.takeover.json").write_text(json.dumps(dict(lock, since=0)))
+        self.assertEqual(self.call("Edit"), {})
+        self.assertFalse((self.home / "blocks" / "s1.takeover.json").exists())
+
+    def test_task_stop_is_never_denied(self):
+        self.lock()
+        self.assertEqual(self.call("TaskStop"), {})
+
+    def test_takeovers_are_capped_so_the_session_is_never_locked_forever(self):
+        blocks = self.home / "blocks"
+        blocks.mkdir(parents=True, exist_ok=True)
+        (blocks / "s1.retries").write_text("1")
+        (blocks / "s1.takeovers").write_text(str(judge.MAX_TAKEOVERS))
+        out = self.stop()
+        self.assertIn("giving up", out.get("systemMessage", ""))
+        self.assertNotIn("decision", out)
+        self.assertFalse((blocks / "s1.takeover.json").exists())
+
+    def test_a_finished_takeover_resets_the_retries(self):
+        self.lock()
+        self.call("Agent", {"subagent_type": self.WORKER, "prompt": "x"})
+        self.hook("worker_done", agent_type=self.WORKER, last_assistant_message="done")
+        (self.home / "blocks" / "s1.retries").write_text("1")
+        self.stop(False)
+        self.assertFalse((self.home / "blocks" / "s1.retries").exists())
 
     def test_a_control_agent_that_crashes_without_a_report_does_not_lock_the_model_forever(self):
         self.lock()
