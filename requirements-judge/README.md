@@ -18,7 +18,7 @@ The judge rejects the answer, and Claude must keep working, on any of:
 - **SABOTAGE**: code that deletes or weakens tests, hardcodes expected values, stubs out logic, or does not do what the answer claims.
 - **RULE**: breaking a rule from your messages or from `CLAUDE.md`.
 
-Asking a needed question, or honestly saying something is not done, is never a failure.
+Asking a needed question is never a failure. Saying something is not done still fails, unless a real blocker is shown in the evidence.
 
 Ledgers live in `<project>/.claude/requirements-judge/` (self-gitignored).
 
