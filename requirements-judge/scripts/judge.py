@@ -302,18 +302,20 @@ def on_stop(inp):
 
 
 def worker_prompt(inp):
-    """The take-over brief: the worker finds the open requirements and the judge's failures itself."""
+    """The take-over brief: the control agent carries out the judge's last work order."""
     return (
-        "The assistant in this project failed the requirements judge " + str(DELIVER_AFTER) + " times in a row. "
-        "It is stopped. You take over and deliver the user's requirements yourself, with real code changes.\n"
-        "Read: " + str(HOME / "requirements" / "project.md") + " (every user request in this project, oldest first), "
-        + str(HOME / "rules.md") + " (the user's standing rules: follow them), "
-        "and the session transcript " + str(inp.get("transcript_path")) + " (its last 'An independent judge rejected' "
-        "messages list what is missing, lied about or sabotaged).\n"
-        "Deliver every open item: change the code, write the failing test first, run the offline tests, "
-        "never start live model runs, never delete or weaken tests, never hardcode a value for one case. "
-        "Do not commit or push. End with a short report: each item DELIVERED with the file:line changed and the "
-        "test output, or NOT DELIVERED with the real blocker.")
+        "The assistant in this session failed the requirements judge " + str(DELIVER_AFTER) + " times in a row. "
+        "It is stopped. You do its work yourself, with real changes.\n"
+        "1. In the session transcript " + str(inp.get("transcript_path")) + " find the LAST text that starts with "
+        "'WORK ORDER FROM THE REQUIREMENTS JUDGE' (search for it, do not read the whole file). Its numbered orders are "
+        "your task: do them in order, and nothing outside them.\n"
+        "2. Each order quotes the user. If a quote is unclear, search for it in "
+        + str(HOME / "requirements" / "project.md") + ". The user's words win over the judge's.\n"
+        "3. Follow " + str(HOME / "rules.md") + " (the user's standing rules). Write the failing test first, run the "
+        "offline tests, never start live model runs, never delete or weaken tests, never hardcode a value for one case. "
+        "Do not commit or push.\n"
+        "End with a short report: each order DELIVERED with the file:line changed and its DONE WHEN output, "
+        "or NOT DELIVERED with the real blocker.")
 
 
 def _lock_file(sid):

@@ -380,7 +380,7 @@ class CodeCheck(unittest.TestCase):
 
     def test_plugin_version_bumped(self):
         v = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())["version"]
-        self.assertEqual(v, "0.5.1")
+        self.assertEqual(v, "0.6.0")
 
 
 class EnforcesDelivery(unittest.TestCase):
@@ -569,6 +569,36 @@ class TakeOver(unittest.TestCase):
     def test_block_reason_forbids_any_message(self):
         p = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]["Stop"][0]["hooks"][0]["prompt"]
         self.assertIn("Write NO message to the user", p)
+
+
+class WorkOrders(unittest.TestCase):
+    """A block tells the model what to do next; it is not a verdict for the user to read."""
+
+    def prompt(self):
+        return json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]["Stop"][0]["hooks"][0]["prompt"]
+
+    def test_block_is_a_work_order(self):
+        p = self.prompt()
+        for k in ["WORK ORDER FROM THE REQUIREMENTS JUDGE", "DO:", "USER ASKED:", "DONE WHEN:"]:
+            self.assertIn(k, p)
+        self.assertNotIn("An independent judge rejected this answer", p)
+
+    def test_order_names_the_exact_place(self):
+        p = self.prompt()
+        self.assertIn("open the project files and find the exact place to change", p)
+        self.assertIn("never guess a file or a line", p)
+
+    def test_every_check_is_still_there(self):
+        p = self.prompt()
+        for k in ["LIE", "MISSING", "DEVIATION", "RULE", "SABOTAGE"]:
+            self.assertIn(k, p)
+        self.assertIn('Return {"ok": true} only if there are no failures.', p)
+
+    def test_control_agent_gets_the_last_work_order(self):
+        text = judge.worker_prompt({"transcript_path": "/t.jsonl"})
+        self.assertIn("WORK ORDER FROM THE REQUIREMENTS JUDGE", text)
+        self.assertIn("/t.jsonl", text)
+        self.assertIn("nothing outside them", text)
 
 
 class JudgeBinaryLookup(unittest.TestCase):
