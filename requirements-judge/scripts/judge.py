@@ -14,6 +14,7 @@ MODEL = os.environ.get("JUDGE_MODEL", "sonnet")
 MAX_BLOCKS = int(os.environ.get("JUDGE_MAX_BLOCKS", "10"))
 DELIVER_AFTER = int(os.environ.get("JUDGE_DELIVER_AFTER", "2"))  # failed retries in a row before the take-over
 WORKER = "requirements-judge:deliverer"  # the control agent shipped in agents/deliverer.md
+WORKER_SECONDS = float(os.environ.get("JUDGE_WORKER_SECONDS", "1800"))  # a running control agent older than this crashed
 SYSTEM_PREFIXES = ("<system-reminder", "<command-", "<local-command", "<task-notification",
                    "<agent-message", "<side-sessions-event", "<ci-monitor-event", "<bash-input", "<bash-stdout", "<bash-stderr", "Caveat:", "[Request interrupted")
 
@@ -349,8 +350,11 @@ def on_deliver(inp):
     sid = inp.get("session_id", "unknown")
     lock = _lock(sid)
     if lock and lock["state"] == "running":
-        _kill("The control agent is still working on your requirements.")
-        return
+        if time.time() - float(lock.get("since", 0)) < WORKER_SECONDS:
+            _kill("The control agent is still working on your requirements.")
+            return
+        _set_lock(sid, state="failed", detail="the control agent stopped without a report")   # it crashed: never lock forever
+        lock = _lock(sid)
     if lock:
         _lock_file(sid).unlink(missing_ok=True)
         delivered = lock["state"] == "done"
@@ -386,7 +390,7 @@ def on_guard(inp):
         return
     out = {"hookEventName": "PreToolUse"}
     if lock["state"] == "pending" and _is_worker_call(inp):
-        _set_lock(sid, state="running")
+        _set_lock(sid, state="running", since=time.time())
         out.update(permissionDecision="allow", updatedInput=dict(inp["tool_input"], prompt=lock["brief"]))
     else:
         out.update(permissionDecision="deny", permissionDecisionReason=

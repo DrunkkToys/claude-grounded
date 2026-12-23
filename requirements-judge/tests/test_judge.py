@@ -522,6 +522,19 @@ class TakeOver(unittest.TestCase):
         self.assertIn("DELIVERED: app.py:1", done["stopReason"])
         self.assertEqual(self.call("Edit"), {})
 
+    def test_a_control_agent_that_crashes_without_a_report_does_not_lock_the_model_forever(self):
+        self.lock()
+        self.call("Agent", {"subagent_type": self.WORKER, "prompt": "x"})
+        lock = json.loads((self.home / "blocks" / "s1.takeover.json").read_text())
+        self.assertEqual(lock["state"], "running")
+        self.assertIn("since", lock)
+        (self.home / "blocks" / "s1.takeover.json").write_text(json.dumps(dict(lock, since=0)))   # it crashed long ago
+        out = self.stop(False)
+        self.assertIs(out["continue"], False)
+        self.assertIn("NOTHING WAS DELIVERED", out["stopReason"])
+        self.assertIn("without a report", out["stopReason"])
+        self.assertFalse((self.home / "blocks" / "s1.takeover.json").exists())
+
     def test_control_agent_that_cannot_start_is_reported_as_nothing_delivered(self):
         self.lock()
         self.call("Agent", {"subagent_type": self.WORKER, "prompt": "x"})
