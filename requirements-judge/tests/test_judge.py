@@ -1,5 +1,6 @@
 import json, os, subprocess, sys, tempfile, unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -379,7 +380,7 @@ class CodeCheck(unittest.TestCase):
 
     def test_plugin_version_bumped(self):
         v = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())["version"]
-        self.assertEqual(v, "0.5.0")
+        self.assertEqual(v, "0.5.1")
 
 
 class EnforcesDelivery(unittest.TestCase):
@@ -453,6 +454,24 @@ class TakeOver(unittest.TestCase):
         self.stop(False)
         self.assertEqual(self.stop(), {})
         return self.stop()
+
+    def test_a_broken_lock_file_does_not_break_the_hooks(self):
+        self.lock()
+        (self.home / "blocks" / "s1.takeover.json").write_text('{"state": "run')
+        self.assertEqual(self.call("Edit"), {})
+        self.hook("prompt", prompt="next")
+        self.assertFalse((self.home / "blocks" / "s1.takeover.json").exists())
+
+    def test_the_lock_is_written_in_one_step(self):
+        home = self.tmp / "judge_home"
+        with mock.patch.object(judge, "HOME", home):
+            judge._set_lock("s1", state="pending", brief="b")
+            self.assertEqual(judge._lock("s1"), {"state": "pending", "brief": "b"})
+            self.assertEqual(sorted(p.name for p in (home / "blocks").iterdir()), ["s1.takeover.json"])
+            with mock.patch.object(judge.os, "replace", side_effect=OSError):
+                with self.assertRaises(OSError):
+                    judge._set_lock("s1", state="running")
+            self.assertEqual(judge._lock("s1"), {"state": "pending", "brief": "b"})
 
     def test_nothing_is_locked_before_the_limit(self):
         self.stop(False)

@@ -231,8 +231,7 @@ def on_prompt(inp):
     c = _counter(sid)
     if c.exists():
         c.unlink()
-    if _lock(sid):
-        _lock_file(sid).unlink()  # the user speaks: the model is free again
+    _lock_file(sid).unlink(missing_ok=True)  # the user speaks: the model is free again
     ev = HOME / "evidence"
     ev.mkdir(parents=True, exist_ok=True)
     (ev / f"{sid}.md").write_text(f"# Evidence for prompt at {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
@@ -322,14 +321,18 @@ def _lock_file(sid):
 
 def _lock(sid):
     """The take-over state {state, detail, brief}, or None when the model is not locked."""
-    f = _lock_file(sid)
-    return json.loads(f.read_text()) if f.exists() else None
+    try:
+        return json.loads(_lock_file(sid).read_text())
+    except (FileNotFoundError, ValueError):
+        return None
 
 
 def _set_lock(sid, **lock):
     f = _lock_file(sid)
     f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text(json.dumps(lock))
+    tmp = f.with_name(f"{f.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(lock))
+    os.replace(tmp, f)
 
 
 def _is_worker_call(inp):
@@ -349,7 +352,7 @@ def on_deliver(inp):
         _kill("The control agent is still working on your requirements.")
         return
     if lock:
-        _lock_file(sid).unlink()
+        _lock_file(sid).unlink(missing_ok=True)
         delivered = lock["state"] == "done"
         detail = lock.get("detail") or "the model refused to start the control agent"
         log({"session": sid, "event": "take_over" if delivered else "take_over_failed", "report": detail})

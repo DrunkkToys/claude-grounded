@@ -31,7 +31,7 @@ The judge rejects five kinds of failure:
 4. **RULE**: a broken rule from your messages or `CLAUDE.md`.
 5. **SABOTAGE**: code that deletes or weakens tests, hardcodes expected values, stubs out logic, or does not do what the answer claims.
 
-The judge runs once per stop. Claude gets one retry, so it never loops. Reporting something honestly as not done is never a failure.
+The judge runs once per stop. After two failed retries in a row Claude is locked, a control agent does the work, and you see its report. Any new message from you unlocks Claude. Reporting something honestly as not done is never a failure.
 
 Ledgers are stored in `<project>/.claude/requirements-judge/` and ignored by git.
 
