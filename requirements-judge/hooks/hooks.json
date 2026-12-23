@@ -46,8 +46,28 @@
         "hooks": [
           {
             "type": "command",
-            "timeout": 1800,
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/judge.py\" deliver"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/judge.py\" guard"
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/judge.py\" worker_done"
           }
         ]
       }

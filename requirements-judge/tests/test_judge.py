@@ -379,7 +379,7 @@ class CodeCheck(unittest.TestCase):
 
     def test_plugin_version_bumped(self):
         v = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())["version"]
-        self.assertEqual(v, "0.4.1")
+        self.assertEqual(v, "0.5.0")
 
 
 class EnforcesDelivery(unittest.TestCase):
@@ -424,86 +424,123 @@ class EnforcesDelivery(unittest.TestCase):
 
 
 class TakeOver(unittest.TestCase):
-    """After the model fails the judge DELIVER_AFTER times in a row, the plugin stops it and
-    a fresh worker model delivers the open requirements itself."""
+    """After DELIVER_AFTER failed retries the model is locked: its only allowed call starts the control
+    agent, a subagent that uses the session's own sign-in. When that agent ends, the model is killed."""
+    WORKER = "requirements-judge:deliverer"
 
-    def run_deliver(self, home, active, extra=None):
-        tmp = home.parent
-        log = tmp / "worker_args.txt"
-        fake = tmp / "fake_worker.sh"
-        fake.write_text("#!/bin/sh\necho \"$@\" > " + str(log) + "\ncat > " + str(tmp / "worker_prompt.txt") +
-                        "\necho 'DELIVERED: removed the hardcode, tests pass'\n")
-        fake.chmod(0o755)
-        env = dict(os.environ, JUDGE_HOME=str(home), JUDGE_WORKER_CMD=str(fake))
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.home = self.tmp / "home"
+        self.tr = self.tmp / "t.jsonl"
+        make_transcript(self.tr)
+
+    def hook(self, mode, **extra):
+        env = dict(os.environ, JUDGE_HOME=str(self.home))
         env.pop("JUDGE_ACTIVE", None)
-        env.update(extra or {})
-        tr = tmp / "t.jsonl"
-        make_transcript(tr)
-        inp = {"session_id": "s1", "transcript_path": str(tr), "cwd": str(tmp), "stop_hook_active": active}
-        r = subprocess.run([sys.executable, str(ROOT / "scripts" / "judge.py"), "deliver"],
-                           input=json.dumps(inp), capture_output=True, text=True, env=env)
-        return r, tmp
+        inp = dict({"session_id": "s1", "transcript_path": str(self.tr), "cwd": str(self.tmp)}, **extra)
+        r = subprocess.run([sys.executable, str(ROOT / "scripts" / "judge.py"), mode],
+                           input=json.dumps(inp), capture_output=True, text=True, env=env, check=True)
+        return json.loads(r.stdout) if r.stdout.strip() else {}
 
-    def test_first_stop_does_not_take_over(self):
-        home = Path(tempfile.mkdtemp()) / "home"
-        r, tmp = self.run_deliver(home, False)
-        self.assertFalse((tmp / "worker_prompt.txt").exists())
+    def stop(self, active=True):
+        return self.hook("deliver", stop_hook_active=active)
 
-    def test_takes_over_after_two_failed_retries(self):
-        home = Path(tempfile.mkdtemp()) / "home"
-        self.run_deliver(home, False)
-        r1, tmp = self.run_deliver(home, True)
-        self.assertFalse((tmp / "worker_prompt.txt").exists())
-        r2, tmp = self.run_deliver(home, True)
-        prompt = (tmp / "worker_prompt.txt").read_text()
-        self.assertIn("requirements/project.md", prompt)
-        self.assertIn(str(tmp / "t.jsonl"), prompt)
-        self.assertIn("DELIVERED", json.loads(r2.stdout)["stopReason"])
-        self.assertIn("took over", json.loads(r2.stdout)["stopReason"])
+    def call(self, tool, tool_input=None, **extra):
+        out = self.hook("guard", tool_name=tool, tool_input=tool_input or {}, **extra)
+        return out.get("hookSpecificOutput", {})
 
-    def test_counter_resets_after_take_over_and_on_a_clean_stop(self):
-        home = Path(tempfile.mkdtemp()) / "home"
-        self.run_deliver(home, True)
-        self.run_deliver(home, True)
-        (home.parent / "worker_prompt.txt").unlink()
-        self.run_deliver(home, True)
-        self.assertFalse((home.parent / "worker_prompt.txt").exists())
-        self.run_deliver(home, False)
-        self.run_deliver(home, True)
-        self.assertFalse((home.parent / "worker_prompt.txt").exists())
+    def lock(self):
+        self.stop(False)
+        self.assertEqual(self.stop(), {})
+        return self.stop()
 
-    def test_worker_is_not_judged_by_itself(self):
-        home = Path(tempfile.mkdtemp()) / "home"
-        self.run_deliver(home, True, {"JUDGE_ACTIVE": "1"})
-        r, tmp = self.run_deliver(home, True, {"JUDGE_ACTIVE": "1"})
-        self.assertFalse((tmp / "worker_prompt.txt").exists())
+    def test_nothing_is_locked_before_the_limit(self):
+        self.stop(False)
+        self.assertEqual(self.stop(), {})
+        self.assertEqual(self.call("Edit"), {})
 
-    def test_hooks_json_runs_deliver_on_stop(self):
-        stop = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]["Stop"]
-        cmds = [h.get("command", "") for e in stop for h in e["hooks"]]
-        self.assertTrue(any(c.endswith("judge.py\" deliver") for c in cmds), cmds)
+    def test_a_clean_stop_resets_the_count(self):
+        self.stop()
+        self.stop(False)
+        self.assertEqual(self.stop(), {})
 
+    def test_failing_model_is_told_to_start_the_control_agent(self):
+        out = self.lock()
+        self.assertEqual(out["decision"], "block")
+        self.assertIn(self.WORKER, out["reason"])
 
+    def test_locked_model_can_only_start_the_control_agent(self):
+        self.lock()
+        self.assertEqual(self.call("Edit")["permissionDecision"], "deny")
+        self.assertEqual(self.call("Agent", {"subagent_type": "Explore"})["permissionDecision"], "deny")
+        ok = self.call("Agent", {"subagent_type": self.WORKER, "prompt": "do nothing", "description": "d"})
+        self.assertEqual(ok["permissionDecision"], "allow")
 
-class SilenceAndKill(unittest.TestCase):
-    """A blocked model may not write to the user until the work is done; a model that keeps failing is killed."""
+    def test_the_brief_comes_from_the_plugin_not_from_the_failing_model(self):
+        self.lock()
+        ok = self.call("Agent", {"subagent_type": self.WORKER, "prompt": "do nothing", "description": "d"})
+        self.assertNotIn("do nothing", ok["updatedInput"]["prompt"])
+        self.assertIn("requirements/project.md", ok["updatedInput"]["prompt"])
+        self.assertIn(str(self.tr), ok["updatedInput"]["prompt"])
+        self.assertEqual(ok["updatedInput"]["subagent_type"], self.WORKER)
+
+    def test_the_control_agent_itself_is_not_locked(self):
+        self.lock()
+        self.assertEqual(self.call("Edit", agent_id="a1"), {})
+
+    def test_model_is_killed_with_the_report_when_the_control_agent_ends(self):
+        self.lock()
+        self.call("Agent", {"subagent_type": self.WORKER, "prompt": "x"})
+        running = self.stop(False)
+        self.assertIs(running["continue"], False)
+        self.assertIn("still working", running["stopReason"])
+        self.assertEqual(self.call("Edit")["permissionDecision"], "deny")
+        self.hook("worker_done", agent_type="Explore", last_assistant_message="other agent")
+        self.assertIn("still working", self.stop(False)["stopReason"])
+        self.hook("worker_done", agent_type=self.WORKER, last_assistant_message="DELIVERED: app.py:1")
+        done = self.stop(False)
+        self.assertIs(done["continue"], False)
+        self.assertIn("DELIVERED: app.py:1", done["stopReason"])
+        self.assertEqual(self.call("Edit"), {})
+
+    def test_control_agent_that_cannot_start_is_reported_as_nothing_delivered(self):
+        self.lock()
+        self.call("Agent", {"subagent_type": self.WORKER, "prompt": "x"})
+        self.hook("tool", hook_event_name="PostToolUseFailure", tool_name="Agent",
+                  tool_input={"subagent_type": self.WORKER}, error="agent type not found")
+        out = self.stop()
+        self.assertIs(out["continue"], False)
+        self.assertIn("NOTHING WAS DELIVERED", out["stopReason"])
+        self.assertIn("agent type not found", out["stopReason"])
+
+    def test_model_that_refuses_to_start_it_is_killed(self):
+        self.lock()
+        out = self.stop()
+        self.assertIs(out["continue"], False)
+        self.assertIn("NOTHING WAS DELIVERED", out["stopReason"])
+
+    def test_a_new_user_message_unlocks(self):
+        self.lock()
+        self.hook("prompt", prompt="do something else")
+        self.assertEqual(self.call("Edit"), {})
+
+    def test_hooks_json_wires_the_take_over(self):
+        hooks = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]
+        for event, mode in [("Stop", "deliver"), ("PreToolUse", "guard"), ("SubagentStop", "worker_done")]:
+            cmds = [h.get("command", "") for e in hooks[event] for h in e["hooks"]]
+            self.assertTrue(any(c.endswith('judge.py" ' + mode) for c in cmds), event)
+
+    def test_the_plugin_ships_the_control_agent(self):
+        text = (ROOT / "agents" / "deliverer.md").read_text()
+        self.assertIn("name: deliverer", text)
 
     def test_block_reason_forbids_any_message(self):
         p = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]["Stop"][0]["hooks"][0]["prompt"]
         self.assertIn("Write NO message to the user", p)
 
-    def test_take_over_kills_the_failing_model(self):
-        home = Path(tempfile.mkdtemp()) / "home"
-        TakeOver.run_deliver(self, home, True)
-        r, _ = TakeOver.run_deliver(self, home, True)
-        out = json.loads(r.stdout)
-        self.assertIs(out["continue"], False)
-        self.assertIn("DELIVERED", out["stopReason"])
 
-
-
-class WorkerStarts(unittest.TestCase):
-    """The worker must really start: hooks get no CLAUDE_CODE_EXECPATH and claude may not be on PATH."""
+class JudgeBinaryLookup(unittest.TestCase):
+    """Hooks get no CLAUDE_CODE_EXECPATH and claude may not be on PATH."""
 
     def test_finds_the_claude_that_runs_this_session_from_its_parent_processes(self):
         from unittest import mock
@@ -522,20 +559,6 @@ class WorkerStarts(unittest.TestCase):
         ppid, exe = judge._process(os.getpid())
         self.assertEqual(ppid, os.getppid())
         self.assertTrue(exe)
-
-    def test_worker_that_fails_is_not_reported_as_a_take_over(self):
-        home = Path(tempfile.mkdtemp()) / "home"
-        bad = home.parent / "bad_worker.sh"
-        bad.write_text("#!/bin/sh\ncat >/dev/null\necho 'Not logged in'\nexit 1\n")
-        bad.chmod(0o755)
-        extra = {"JUDGE_WORKER_CMD": str(bad)}
-        TakeOver.run_deliver(self, home, True, extra)
-        r, _ = TakeOver.run_deliver(self, home, True, extra)
-        out = json.loads(r.stdout)
-        self.assertIs(out["continue"], False)
-        self.assertIn("NOTHING WAS DELIVERED", out["stopReason"])
-        self.assertIn("Not logged in", out["stopReason"])
-        self.assertNotIn("took over", out["stopReason"])
 
 
 if __name__ == "__main__":

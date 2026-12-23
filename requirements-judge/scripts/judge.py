@@ -13,8 +13,7 @@ HOME = Path(os.environ.get("JUDGE_HOME", Path.home() / ".claude" / "requirements
 MODEL = os.environ.get("JUDGE_MODEL", "sonnet")
 MAX_BLOCKS = int(os.environ.get("JUDGE_MAX_BLOCKS", "10"))
 DELIVER_AFTER = int(os.environ.get("JUDGE_DELIVER_AFTER", "2"))  # failed retries in a row before the take-over
-DELIVER_TIMEOUT = int(os.environ.get("JUDGE_DELIVER_TIMEOUT", "1700"))
-WORKER_TOOLS = "Read,Edit,Write,MultiEdit,Grep,Glob,Bash"
+WORKER = "requirements-judge:deliverer"  # the control agent shipped in agents/deliverer.md
 SYSTEM_PREFIXES = ("<system-reminder", "<command-", "<local-command", "<task-notification",
                    "<agent-message", "<side-sessions-event", "<ci-monitor-event", "<bash-input", "<bash-stdout", "<bash-stderr", "Caveat:", "[Request interrupted")
 
@@ -232,6 +231,8 @@ def on_prompt(inp):
     c = _counter(sid)
     if c.exists():
         c.unlink()
+    if _lock(sid):
+        _lock_file(sid).unlink()  # the user speaks: the model is free again
     ev = HOME / "evidence"
     ev.mkdir(parents=True, exist_ok=True)
     (ev / f"{sid}.md").write_text(f"# Evidence for prompt at {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
@@ -256,6 +257,8 @@ def on_tool(inp):
     with open(ev / f"{sid}.md", "a") as f:
         f.write(f"\n{who}CALL {inp.get('tool_name')}: {json.dumps(inp.get('tool_input'))[:4000]}\n"
                 f"{label}: {resp[:6000]}\n")
+    if failed and _is_worker_call(inp) and _lock(sid):
+        _set_lock(sid, state="failed", detail=resp[:2000])
     if not failed:  # any tool can change code (Edit, Bash sed, a subagent): refresh the diff after each call
         head_file = ev / f"{sid}.head"
         base = head_file.read_text().strip() if head_file.exists() else ""
@@ -313,9 +316,46 @@ def worker_prompt(inp):
         "test output, or NOT DELIVERED with the real blocker.")
 
 
+def _lock_file(sid):
+    return HOME / "blocks" / f"{sid}.takeover.json"
+
+
+def _lock(sid):
+    """The take-over state {state, detail, brief}, or None when the model is not locked."""
+    f = _lock_file(sid)
+    return json.loads(f.read_text()) if f.exists() else None
+
+
+def _set_lock(sid, **lock):
+    f = _lock_file(sid)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps(lock))
+
+
+def _is_worker_call(inp):
+    return (inp.get("tool_name") == "Agent" and not inp.get("agent_id")
+            and (inp.get("tool_input") or {}).get("subagent_type") == WORKER)
+
+
+def _kill(text):
+    print(json.dumps({"continue": False, "stopReason": f"REQUIREMENTS JUDGE stopped the model. {text}"}))
+
+
 def on_deliver(inp):
-    """Stop hook: after DELIVER_AFTER failed retries in a row, stop the model and let a worker deliver."""
+    """Stop hook: after DELIVER_AFTER failed retries in a row, lock the model and have the control agent deliver."""
     sid = inp.get("session_id", "unknown")
+    lock = _lock(sid)
+    if lock and lock["state"] == "running":
+        _kill("The control agent is still working on your requirements.")
+        return
+    if lock:
+        _lock_file(sid).unlink()
+        delivered = lock["state"] == "done"
+        detail = lock.get("detail") or "the model refused to start the control agent"
+        log({"session": sid, "event": "take_over" if delivered else "take_over_failed", "report": detail})
+        _kill(f"The control agent finished. Its report (verify it):\n{detail}" if delivered else
+              f"The control agent did not run, NOTHING WAS DELIVERED: {detail}")
+        return
     f = HOME / "blocks" / f"{sid}.retries"
     if not inp.get("stop_hook_active"):
         if f.exists():
@@ -328,22 +368,35 @@ def on_deliver(inp):
         return
     if f.exists():
         f.unlink()
-    cmd = ([os.environ["JUDGE_WORKER_CMD"]] if os.environ.get("JUDGE_WORKER_CMD") else
-           [judge_binary(), "-p", "--permission-mode", "acceptEdits", "--allowedTools", WORKER_TOOLS])
-    env = dict(os.environ, JUDGE_ACTIVE="1")  # the worker is not judged by its own hooks
-    cwd = os.environ.get("CLAUDE_PROJECT_DIR") or inp.get("cwd") or os.getcwd()
-    try:
-        r = subprocess.run(cmd, input=worker_prompt(inp), capture_output=True, text=True,
-                           timeout=DELIVER_TIMEOUT, env=env, cwd=cwd)
-        worked = r.returncode == 0
-        report = (r.stdout.strip() or r.stderr.strip())[-4000:]
-    except Exception as e:
-        worked, report = False, str(e)
-    outcome = ("and took over. Worker report (verify it):" if worked else
-               "but the worker failed: NOTHING WAS DELIVERED. Worker error:")
-    log({"session": sid, "event": "take_over" if worked else "take_over_failed", "report": report})
-    print(json.dumps({"continue": False,  # the failing model is killed: it may not answer
-                      "stopReason": f"REQUIREMENTS JUDGE killed the model after {n} failed retries {outcome}\n{report}"}))
+    _set_lock(sid, state="pending", brief=worker_prompt(inp))
+    print(json.dumps({"decision": "block", "reason":
+                      f"You failed the requirements {n} times in a row. You are locked: every tool is denied except one "
+                      f"call, Agent with subagent_type \"{WORKER}\". Make that call now and write nothing. "
+                      "The plugin supplies its instructions."}))
+
+
+def on_guard(inp):
+    """PreToolUse: a locked model may only start the control agent, with the plugin's own brief."""
+    sid = inp.get("session_id", "unknown")
+    lock = _lock(sid)
+    if not lock or inp.get("agent_id"):
+        return
+    out = {"hookEventName": "PreToolUse"}
+    if lock["state"] == "pending" and _is_worker_call(inp):
+        _set_lock(sid, state="running")
+        out.update(permissionDecision="allow", updatedInput=dict(inp["tool_input"], prompt=lock["brief"]))
+    else:
+        out.update(permissionDecision="deny", permissionDecisionReason=
+                   f"Locked by the requirements judge: only the control agent ({WORKER}) may work now.")
+    print(json.dumps({"hookSpecificOutput": out}))
+
+
+def on_worker_done(inp):
+    """SubagentStop: keep the control agent's report for the Stop hook."""
+    sid = inp.get("session_id", "unknown")
+    lock = _lock(sid)
+    if lock and lock["state"] == "running" and inp.get("agent_type") == WORKER:
+        _set_lock(sid, state="done", detail=(inp.get("last_assistant_message") or "no report")[-4000:])
 
 
 def main():
@@ -363,6 +416,10 @@ def main():
         on_tool(inp)
     elif mode == "deliver":
         on_deliver(inp)
+    elif mode == "guard":
+        on_guard(inp)
+    elif mode == "worker_done":
+        on_worker_done(inp)
     else:
         on_stop(inp)
 
