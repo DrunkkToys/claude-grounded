@@ -379,7 +379,7 @@ class CodeCheck(unittest.TestCase):
 
     def test_plugin_version_bumped(self):
         v = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())["version"]
-        self.assertEqual(v, "0.4.0")
+        self.assertEqual(v, "0.4.1")
 
 
 class EnforcesDelivery(unittest.TestCase):
@@ -499,6 +499,43 @@ class SilenceAndKill(unittest.TestCase):
         out = json.loads(r.stdout)
         self.assertIs(out["continue"], False)
         self.assertIn("DELIVERED", out["stopReason"])
+
+
+
+class WorkerStarts(unittest.TestCase):
+    """The worker must really start: hooks get no CLAUDE_CODE_EXECPATH and claude may not be on PATH."""
+
+    def test_finds_the_claude_that_runs_this_session_from_its_parent_processes(self):
+        from unittest import mock
+        exe = Path(tempfile.mkdtemp()) / "app dir" / "claude"
+        exe.parent.mkdir()
+        exe.write_text("#!/bin/sh\n")
+        exe.chmod(0o755)
+        chain = {50: (40, "/bin/sh"), 40: (30, str(exe)), 30: (1, "/Applications/Claude")}
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_EXECPATH"}
+        with mock.patch.dict(os.environ, dict(env, PATH="/nonexistent"), clear=True), \
+             mock.patch.object(judge.os, "getppid", return_value=50), \
+             mock.patch.object(judge, "_process", side_effect=lambda pid: chain.get(pid)):
+            self.assertEqual(judge.judge_binary(), str(exe))
+
+    def test_process_lookup_reads_a_real_process(self):
+        ppid, exe = judge._process(os.getpid())
+        self.assertEqual(ppid, os.getppid())
+        self.assertTrue(exe)
+
+    def test_worker_that_fails_is_not_reported_as_a_take_over(self):
+        home = Path(tempfile.mkdtemp()) / "home"
+        bad = home.parent / "bad_worker.sh"
+        bad.write_text("#!/bin/sh\ncat >/dev/null\necho 'Not logged in'\nexit 1\n")
+        bad.chmod(0o755)
+        extra = {"JUDGE_WORKER_CMD": str(bad)}
+        TakeOver.run_deliver(self, home, True, extra)
+        r, _ = TakeOver.run_deliver(self, home, True, extra)
+        out = json.loads(r.stdout)
+        self.assertIs(out["continue"], False)
+        self.assertIn("NOTHING WAS DELIVERED", out["stopReason"])
+        self.assertIn("Not logged in", out["stopReason"])
+        self.assertNotIn("took over", out["stopReason"])
 
 
 if __name__ == "__main__":

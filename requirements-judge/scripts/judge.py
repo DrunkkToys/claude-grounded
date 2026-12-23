@@ -155,12 +155,32 @@ def parse_verdict(text):
     return {"pass": False, "failures": [f"JUDGE: unreadable verdict: {text[:300]}"]}
 
 
+def _process(pid):
+    """(parent pid, executable) of a process, or None."""
+    try:
+        out = subprocess.run(["ps", "-o", "ppid=,comm=", "-p", str(pid)],
+                             capture_output=True, text=True, timeout=10).stdout.strip()
+        ppid, exe = out.split(None, 1)
+        return int(ppid), exe
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
 def judge_binary():
-    """The claude CLI: the one running this session first, then PATH."""
+    """The claude CLI: the one running this session (env, then parent processes, as hooks get no
+    CLAUDE_CODE_EXECPATH), then PATH."""
     import shutil
     p = os.environ.get("CLAUDE_CODE_EXECPATH")
     if p and os.access(p, os.X_OK):
         return p
+    pid = os.getppid()
+    while pid > 1:
+        found = _process(pid)
+        if not found:
+            break
+        pid, exe = found
+        if os.path.isabs(exe) and os.path.basename(exe) == "claude" and os.access(exe, os.X_OK):
+            return exe
     return shutil.which("claude") or "claude"
 
 
@@ -315,13 +335,15 @@ def on_deliver(inp):
     try:
         r = subprocess.run(cmd, input=worker_prompt(inp), capture_output=True, text=True,
                            timeout=DELIVER_TIMEOUT, env=env, cwd=cwd)
+        worked = r.returncode == 0
         report = (r.stdout.strip() or r.stderr.strip())[-4000:]
     except Exception as e:
-        report = f"WORKER FAILED: {e}"
-    log({"session": sid, "event": "take_over", "report": report})
+        worked, report = False, str(e)
+    outcome = ("and took over. Worker report (verify it):" if worked else
+               "but the worker failed: NOTHING WAS DELIVERED. Worker error:")
+    log({"session": sid, "event": "take_over" if worked else "take_over_failed", "report": report})
     print(json.dumps({"continue": False,  # the failing model is killed: it may not answer
-                      "stopReason": f"REQUIREMENTS JUDGE killed the model after {n} failed retries and took over. "
-                                    f"Worker report (verify it):\n{report}"}))
+                      "stopReason": f"REQUIREMENTS JUDGE killed the model after {n} failed retries {outcome}\n{report}"}))
 
 
 def main():
