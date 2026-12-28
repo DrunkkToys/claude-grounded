@@ -39,7 +39,7 @@ Restart Claude Code after installing or updating.
 
 ## Limits
 
-- The judge is a model and can be wrong.
+- The judge is a model and can be wrong. It looks up the commands you ran yourself in the transcript, and reads the code as it is now before it orders a change.
 - The new session needs the Claude desktop app (`start_session`). Elsewhere the session is stopped and says that nothing was delivered.
 - Claude Code lets a stop through after 8 consecutive rejections with no tool call.
 - Sessions that share a folder are told apart by the files that change while their own tool calls run. A file both changed counts for both.

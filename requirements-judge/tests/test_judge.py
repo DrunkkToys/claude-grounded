@@ -412,7 +412,7 @@ class CodeCheck(unittest.TestCase):
 
     def test_plugin_version_bumped(self):
         v = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())["version"]
-        self.assertEqual(v, "0.9.7")
+        self.assertEqual(v, "0.9.8")
 
 
 class EnforcesDelivery(unittest.TestCase):
@@ -958,6 +958,14 @@ class WorkOrders(unittest.TestCase):
         for k in ["WORK ORDER FROM THE REQUIREMENTS JUDGE", "DO:", "USER ASKED:", "DONE WHEN:"]:
             self.assertIn(k, p)
         self.assertNotIn("An independent judge rejected this answer", p)
+
+    def test_the_judge_sees_what_the_user_ran_and_the_code_as_it_is_now(self):
+        """The live run of 2026-12-28: it called the user's own pull a lie and ordered a fix that the pull had brought."""
+        p = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]["Stop"][0]["hooks"][0]["prompt"]
+        self.assertIn("transcript_path", p)
+        self.assertIn("<bash-input>", p)
+        self.assertIn("Code printed in the evidence may have changed since", p)
+        self.assertIn("already there is delivered", p)
 
     def test_order_names_the_exact_place(self):
         p = self.prompt()
