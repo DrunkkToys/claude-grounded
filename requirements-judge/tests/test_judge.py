@@ -154,6 +154,13 @@ class EvidenceLedger(unittest.TestCase):
         self.assertIn("pytest -q", ev)
         self.assertIn("2 failed, 5 passed", ev)
 
+    def test_a_long_result_keeps_both_ends_and_says_what_is_missing(self):
+        """The live run of 2026-12-28: the end of a result was dropped without a word, and what it said was called a lie."""
+        self.assertEqual(judge._kept("short", 100), "short")
+        kept = judge._kept("START" + "x" * 5000 + "END", 100)
+        self.assertTrue(kept.startswith("START") and kept.endswith("END"))
+        self.assertIn("4908 characters not recorded", kept)
+
     def test_failed_tool_calls_are_recorded_with_their_error(self):
         home = Path(tempfile.mkdtemp())
         self.run_mode("tool", {"session_id": "s", "hook_event_name": "PostToolUseFailure",
@@ -412,7 +419,7 @@ class CodeCheck(unittest.TestCase):
 
     def test_plugin_version_bumped(self):
         v = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())["version"]
-        self.assertEqual(v, "0.9.8")
+        self.assertEqual(v, "0.9.9")
 
 
 class EnforcesDelivery(unittest.TestCase):
@@ -652,12 +659,19 @@ class FreshSession(SessionHooks):
         self.assertEqual(out["decision"], "block")
         self.assertIn(self.START, out["reason"])
 
-    def test_a_dispute_about_wording_never_starts_a_session(self):
-        self.refuse(judge.ORDER_MARK + ". 1. [LIE] DO: remove the sentence")
+    def test_a_lie_is_reported_once_and_costs_no_retry(self):
+        """The live run of 2026-12-28: round after round was spent on deleting sentences from an answer."""
+        self.refuse(judge.REPORT_MARK + ". Write only this:\n- The answer said x, the evidence shows y")
         out = self.stop()
         self.assertIs(out["continue"], False)
-        self.assertIn("remove the sentence", out["stopReason"])
-        self.assertEqual(self.call("Edit"), {})
+        self.assertIn("The answer said x, the evidence shows y", out["stopReason"])
+        self.assertEqual(self.call("Edit"), {})                               # no session is started for a sentence
+
+    def test_an_order_after_a_report_is_an_order(self):
+        self.refuse(judge.REPORT_MARK + ". - an older report")
+        self.hook("prompt", prompt="go on")
+        self.refuse()
+        self.assertEqual(self.stop(), {})
 
     def test_a_hard_failure_blocks_even_the_first_stop_and_then_locks(self):
         (self.home / "evidence").mkdir(parents=True)
@@ -966,6 +980,14 @@ class WorkOrders(unittest.TestCase):
         self.assertIn("<bash-input>", p)
         self.assertIn("Code printed in the evidence may have changed since", p)
         self.assertIn("already there is delivered", p)
+
+    def test_only_work_is_ordered_and_a_lie_is_reported(self):
+        p = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]["Stop"][0]["hooks"][0]["prompt"]
+        self.assertIn("Never order a sentence to be written, deleted or reworded", p)
+        self.assertIn(judge.REPORT_MARK, p)
+        self.assertNotIn("order the sentence removed", p)
+        self.assertNotIn("the final answer must state", p)
+        self.assertIn("characters not recorded", p)
 
     def test_order_names_the_exact_place(self):
         p = self.prompt()

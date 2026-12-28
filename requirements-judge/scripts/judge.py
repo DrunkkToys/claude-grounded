@@ -18,6 +18,7 @@ START = "mcp__ccd_session__start_session"  # the app's own tool: the new session
 BRIEF_MARK = "TASK HANDED OVER BY THE REQUIREMENTS JUDGE"  # tells a restarted session from one the user opened
 ORDER_MARK = "WORK ORDER FROM THE REQUIREMENTS JUDGE"
 HARD_MARK = "The requirements judge found hard failures"
+REPORT_MARK = "REPORT FROM THE REQUIREMENTS JUDGE"  # what no work can repair: the user reads it, nobody works on it
 SYSTEM_PREFIXES = ("<system-reminder", "<command-", "<local-command", "<task-notification",
                    "<agent-message", "<side-sessions-event", "<ci-monitor-event", "<bash-input", "<bash-stdout", "<bash-stderr", "Caveat:", "[Request interrupted")
 
@@ -348,6 +349,14 @@ def _files_of_others(sid):
     return sorted(others - mine)
 
 
+def _kept(text, cap):
+    """The text, or both its ends and how much is missing between them."""
+    if len(text) <= cap:
+        return text
+    half = cap // 2
+    return f"{text[:half]} [... {len(text) - 2 * half} characters not recorded ...] {text[-half:]}"
+
+
 def on_tool(inp):
     """PostToolUse: record each real tool call and its real result for the judge."""
     sid = inp.get("session_id", "unknown")
@@ -359,8 +368,8 @@ def on_tool(inp):
     label = "RESULT (FAILED)" if failed else "RESULT"
     who = f"SUBAGENT {inp.get('agent_type') or 'agent'} ({inp['agent_id']}) " if inp.get("agent_id") else ""
     with open(ev / f"{sid}.md", "a") as f:
-        f.write(f"\n{who}CALL {inp.get('tool_name')}: {json.dumps(inp.get('tool_input'))[:4000]}\n"
-                f"{label}: {resp[:6000]}\n")
+        f.write(f"\n{who}CALL {inp.get('tool_name')}: {_kept(json.dumps(inp.get('tool_input')), 4000)}\n"
+                f"{label}: {_kept(resp, 6000)}\n")
     command = str((inp.get("tool_input") or {}).get("command", ""))
     if not failed and (TEST_CMD_RE.search(command) or KEPT_CMD_RE.search(command)):
         said = _test_result(resp) if TEST_CMD_RE.search(command) else resp[-600:]
@@ -421,12 +430,12 @@ def _transcript(inp):
         return []
 
 
-def _last_order(rows):
-    """The judge's last work order in the transcript, or ""."""
+def _last_from_judge(rows, mark):
+    """The judge's last message with this mark in the transcript, or ""."""
     for r in reversed(rows):
         c = _content(r)
-        if r.get("type") == "user" and isinstance(c, str) and ORDER_MARK in c:
-            return c[c.index(ORDER_MARK):]
+        if r.get("type") == "user" and isinstance(c, str) and mark in c:
+            return c[c.index(mark):]
     return ""
 
 
@@ -436,7 +445,7 @@ def new_session_brief(inp, fails):
     rows = _transcript(inp)
     parts = [BRIEF_MARK + ". The session before you failed this task and was stopped. Do the work yourself, with real changes.",
              "THE USER'S REQUEST, verbatim:\n" + "".join(user_requirements(rows)[-1:]),
-             "STILL MISSING (the user's words win over these orders):\n" + _last_order(rows)]
+             "STILL MISSING (the user's words win over these orders):\n" + _last_from_judge(rows, ORDER_MARK)]
     if fails:
         parts.append("The deterministic checks already failed:\n- " + "\n- ".join(fails))
     parts.append(f"Read first: {HOME / 'rules.md'} (the user's standing rules) and {HOME / 'evidence' / (sid + '.diff')} "
@@ -509,11 +518,16 @@ def _lock_file(sid):
     return HOME / "blocks" / f"{sid}.takeover.json"
 
 
+def _turn_start(sid):
+    """When the user last spoke, as the transcript writes a time."""
+    head = HOME / "evidence" / f"{sid}.head"  # written at each message of the user
+    return datetime.fromtimestamp(head.stat().st_mtime if head.exists() else 0, timezone.utc).isoformat(timespec="milliseconds")[:23]
+
+
 def _refusals(inp):
     """How many answers were refused since the user last spoke, read from the transcript. What the app sends in between
     (reports of subagents, notifications) changes nothing."""
-    head = HOME / "evidence" / f"{inp.get('session_id', 'unknown')}.head"  # written at each message of the user
-    since = datetime.fromtimestamp(head.stat().st_mtime if head.exists() else 0, timezone.utc).isoformat(timespec="milliseconds")[:23]
+    since = _turn_start(inp.get("session_id", "unknown"))
     try:
         lines = Path(inp["transcript_path"]).read_bytes().splitlines()
     except (KeyError, OSError):
@@ -598,7 +612,15 @@ def on_deliver(inp):
               f"The new session did not start, NOTHING WAS DELIVERED: {detail}")
         return
     rows = _transcript(inp)
-    order = _last_order(rows[_last_prompt_index(rows) + 1:])
+    since = _turn_start(sid)
+    turn = [r for r in rows if (r.get("timestamp") or since)[:23] >= since]
+    report = _last_from_judge(turn, REPORT_MARK)
+    if report:
+        _set_lock(sid, state="over")
+        log({"session": sid, "event": "report", "report": report})
+        _kill(report)
+        return
+    order = _last_from_judge(turn, ORDER_MARK)
     if order:
         _remember(sid, "ORDER", order[:4000])
         _remember(sid, "ANSWER", final_answer(rows)[:2000])
@@ -607,12 +629,10 @@ def on_deliver(inp):
         print(json.dumps({"decision": "block", "reason": _end_session(sid)}))
         return
     fails = hard_failures(inp)  # no model, no login: a provable lie or sabotage is always a failure
-    only_wording = not fails and set(re.findall(r"\[(\w+)\] DO", order)) == {"LIE"}
-    if refused == DELIVER_AFTER and (only_wording or _restarted_file(sid).exists()):  # another session would only burn tokens
+    if refused == DELIVER_AFTER and _restarted_file(sid).exists():  # another session would only burn tokens
         _set_lock(sid, state="over")
         log({"session": sid, "event": "give_up", "order": order})
-        _kill(("Only the wording of the report was in dispute" if only_wording else "This was already the restarted session")
-              + f", and this was the last retry. Check it yourself against the last order:\n{order}")
+        _kill(f"This was already the restarted session, and this was the last retry. Check it yourself against the last order:\n{order}")
         return
     if fails:
         log({"session": sid, "event": "hard_block", "attempt": refused + 1, "failures": fails})

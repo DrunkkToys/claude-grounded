@@ -24,7 +24,7 @@ The judge checks the current task only: a follow-up refines it, an unrelated req
 
 The judge has a state per session, `state/<session>.md`: your messages, every test run, commit and push with its result, each work order and the answer to it. It is never wiped, so work proven in an earlier message stays proven and a closed order is not given again.
 
-After a refused answer Claude gets one retry (`JUDGE_DELIVER_AFTER`). If that is refused too, the session is over until you write again; reports of subagents and notifications do not start the count again. Its only allowed call puts up a card for a new session of the desktop app, which you start with one click (the app lets no hook start a session by itself), with a brief the plugin writes to a file: your latest message, the last work order, the rules, the state and the diff. The old session is then stopped. A restarted session that fails too is stopped, never restarted; so is a session where only the wording of the report is in dispute.
+After a refused answer Claude gets one retry (`JUDGE_DELIVER_AFTER`). If that is refused too, the session is over until you write again; reports of subagents and notifications do not start the count again. Its only allowed call puts up a card for a new session of the desktop app, which you start with one click (the app lets no hook start a session by itself), with a brief the plugin writes to a file: your latest message, the last work order, the rules, the state and the diff. The old session is then stopped. A restarted session that fails too is stopped, never restarted. A lie or a broken rule that no work can repair is reported to you once and never sent back as work.
 
 Ledgers live in `<project>/.claude/requirements-judge/` (self-gitignored).
 
