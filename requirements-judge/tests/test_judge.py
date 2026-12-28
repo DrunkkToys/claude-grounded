@@ -411,7 +411,7 @@ class CodeCheck(unittest.TestCase):
 
     def test_plugin_version_bumped(self):
         v = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())["version"]
-        self.assertEqual(v, "0.9.0")
+        self.assertEqual(v, "0.9.1")
 
 
 class EnforcesDelivery(unittest.TestCase):
@@ -766,6 +766,24 @@ class State(SessionHooks):
         self.hook("prompt", prompt="and?")
         self.answer("I pushed it.")
         self.assertIn("git push", self.stop(False)["reason"])
+
+    def test_printed_words_are_not_a_command(self):
+        """The live run of 2026-12-28: the turn only printed `git commit`, and the commit of an earlier turn was called a lie."""
+        self.ran("git commit -qm x && git push origin x", {"stdout": "ok"})
+        self.hook("prompt", prompt="did you commit and push?")
+        self.hook("tool", hook_event_name="PostToolUse", tool_name="Write", tool_response="ok",
+                  tool_input={"content": "git commit; git push"})
+        self.ran("cat notes", {"stdout": "he ran git commit and git push"})
+        self.answer("I committed and pushed it.")
+        self.assertEqual(self.stop(False), {})
+
+    def test_printed_words_prove_nothing_either(self):
+        self.ran("cat notes", {"stdout": "he ran git commit and git push"})
+        self.ran("ls", {"stdout": "ok"})
+        self.answer("I committed and pushed it.")
+        reason = self.stop(False)["reason"]
+        self.assertIn("no successful git commit", reason)
+        self.assertIn("no successful git push", reason)
 
     def test_a_push_on_a_later_line_of_the_command_counts(self):
         self.ran("cd repo\ngit push origin x", {"stdout": "ok"})

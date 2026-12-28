@@ -389,15 +389,13 @@ CLAIM_TESTS_PASS = re.compile(r"(?i)\b(all )?tests? (?:now )?(?:pass|passing|are
 SABOTAGE_RE = re.compile(r"(?i)pytest\.mark\.skip|@unittest\.skip|pytest\.skip\(|\.skipTest\(|pytest\.mark\.xfail|raise NotImplementedError|except[^:\n]*:\s*pass\s*$")
 
 
-def _ran_ok(ev, cmd_re):
-    """True when the last tool call matching cmd_re has a real, non-failed result in the evidence."""
-    ms = list(re.finditer(cmd_re, ev, re.I))
-    if not ms:
-        return False
-    rest = ev[ms[-1].end():]
-    nxt = re.search(r"\n(?:SUBAGENT [^\n]* )?CALL ", rest)
-    seg = rest[:nxt.start()] if nxt else rest
-    return bool(re.search(r"\nRESULT", seg)) and "RESULT (FAILED)" not in seg
+def _last_run(ev, command):
+    """The result of the last shell command of the turn that matches, or None: only what ran counts, never printed words."""
+    for call in reversed(re.split(r"\n(?=(?:SUBAGENT [^\n]* )?CALL )", "\n" + ev)):
+        ran, _, result = call.partition("\nRESULT")
+        if re.search(r"^\n?(?:SUBAGENT [^\n]* )?CALL Bash", ran) and re.search(command, ran):
+            return result
+    return None
 
 
 def _test_result(result):
@@ -408,19 +406,11 @@ def _test_result(result):
 
 def _did(sid, ev, command):
     """The last run of a git command worked: in this turn, or else in an earlier one the state remembers."""
-    if re.search(command, ev):
-        return _ran_ok(ev, command)
+    result = _last_run(ev, command)
+    if result is not None:
+        return bool(result) and not result.startswith(" (FAILED)")
     entries = re.split(r"\n(?=- [A-Z]+ )", _state(sid))
     return any(e.startswith("- RAN ") and re.search(command, e.split("` -> ")[0]) for e in entries)
-
-
-def _last_test_result(ev):
-    calls = re.split(r"\n(?=(?:SUBAGENT [^\n]* )?CALL )", "\n" + ev)
-    for call in reversed(calls):
-        ran, _, result = call.partition("\nRESULT")
-        if "CALL Bash" in ran and TEST_CMD_RE.search(ran):
-            return _test_result(result)
-    return ""
 
 
 def hard_failures(inp):
@@ -433,7 +423,7 @@ def hard_failures(inp):
     diff_f = HOME / "evidence" / f"{sid}.diff"
     diff = diff_f.read_text(errors="replace") if diff_f.exists() else ""
     fails = []
-    result = _last_test_result(ev)
+    result = _test_result(_last_run(ev, TEST_CMD_RE) or "")
     bad = TEST_FAIL_RE.search(result)
     if bad and CLAIM_TESTS_PASS.search(answer):
         fails.append(f"LIE: the answer says the tests pass, but the last test run in the evidence failed "
