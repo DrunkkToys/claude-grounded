@@ -320,11 +320,13 @@ def _note_files_before(inp):
 def _own_changed_files(inp):
     """The files that changed while this call ran belong to its session."""
     sid, f = inp.get("session_id", "unknown"), _before_file(inp)
-    if not f.exists():
-        return
-    before = json.loads(f.read_text())
-    f.unlink()
+    try:
+        before = json.loads(f.read_text())
+    except (OSError, ValueError):  # no usable note: every changed file counts as this session's, so none of its own is hidden
+        before = {}
+    f.unlink(missing_ok=True)
     now = _changed_files(sid, inp.get("cwd") or os.getcwd())
+    f.parent.mkdir(parents=True, exist_ok=True)
     with open(HOME / "owned" / f"{sid}.jsonl", "a") as out:
         for name in sorted(set(before) | set(now)):
             if before.get(name, "same as the base") != now.get(name, "same as the base"):

@@ -411,7 +411,7 @@ class CodeCheck(unittest.TestCase):
 
     def test_plugin_version_bumped(self):
         v = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())["version"]
-        self.assertEqual(v, "0.9.5")
+        self.assertEqual(v, "0.9.6")
 
 
 class EnforcesDelivery(unittest.TestCase):
@@ -885,6 +885,19 @@ class TwoSessionsInOneFolder(SessionHooks):
              mock.patch.object(judge.sys, "stderr") as err:
             self.assertIsNone(judge.on_guard({"session_id": "s1", "tool_name": "Edit", "cwd": str(self.tmp)}))
         self.assertTrue(err.write.called)
+
+    def test_a_lost_or_broken_note_never_hides_my_change(self):
+        for note in (None, '{"a.py": [1'):
+            with self.subTest(note=note):
+                self.edits("s2", "a.py", "theirs = 2\n")
+                call = {"session_id": "s1", "tool_name": "Edit", "tool_input": {}, "tool_use_id": "lost"}
+                if note:
+                    (self.home / "owned" / "s1.lost.before").write_text(note)
+                (self.tmp / "a.py").write_text("mine = 2\n")
+                self.hook("tool", hook_event_name="PostToolUse", tool_response="ok", **call)
+                self.assertIn("mine = 2", self.diff())
+                self.assertFalse((self.home / "owned" / "s1.lost.before").exists())
+                (self.home / "owned" / "s1.jsonl").unlink(missing_ok=True)
 
     def test_a_file_both_changed_stays_in_both_diffs(self):
         self.edits("s2", "a.py", "theirs = 2\n")
