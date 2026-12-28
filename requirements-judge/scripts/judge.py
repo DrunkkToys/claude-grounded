@@ -297,7 +297,7 @@ def on_tool(inp):
         said = _test_result(resp) if TEST_CMD_RE.search(command) else resp[-600:]
         _remember(sid, "RAN", f"{time.strftime('%Y-%m-%d %H:%M:%S')} `{command[:400]}` -> {said[-600:]}")
     if inp.get("tool_name") == START and not inp.get("agent_id") and _lock(sid):
-        started = not failed and re.search(r"\blocal_\w", resp)  # a refusal is also a normal result, without a session id
+        started = not failed and re.search(r"\btask_(?!id\b)\w", resp)  # a refusal is also a normal result, without the id of a card
         _set_lock(sid, state="done" if started else "failed", detail=resp[:2000])
     if not failed:  # any tool can change code (Edit, Bash sed, a subagent): refresh the diff after each call
         head_file = ev / f"{sid}.head"
@@ -467,8 +467,9 @@ def _brief_file(sid):
 
 
 def _start_input(sid):
-    """The one call an ended session may make. The brief is in a file, so the call runs as auto mode reviewed it."""
-    return {"title": "Deliver the task the last session failed", "initiation": "user_asked", "context": "fresh",
+    """The one call an ended session may make. The brief is in a file, so the call runs as auto mode reviewed it. It is a
+    proposal, a card the user clicks: the app starts no session by itself on a turn that a hook continued."""
+    return {"title": "Deliver the task the last session failed", "initiation": "own_initiative", "context": "fresh",
             "use_worktree": False, "prompt": f"{BRIEF_MARK}. Read {_brief_file(sid)} and do what it says.",
             "background": "The user's requirements judge stopped the session that worked on this task after repeated "
                           "failures. The brief holds the whole task; nothing else from that session is needed."}
@@ -513,7 +514,7 @@ def on_deliver(inp):
         started = lock["state"] == "done"
         detail = lock.get("detail") or "the model refused to start the new session"
         log({"session": sid, "event": "restart" if started else "restart_failed", "report": detail})
-        _kill(f"A new session has your task: {detail}" if started else
+        _kill(f"A new session is ready with only your task: click its card to start it. {detail}" if started else
               f"The new session did not start, NOTHING WAS DELIVERED: {detail}")
         return
     rows = _transcript(inp)

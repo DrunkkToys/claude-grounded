@@ -411,7 +411,7 @@ class CodeCheck(unittest.TestCase):
 
     def test_plugin_version_bumped(self):
         v = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())["version"]
-        self.assertEqual(v, "0.9.1")
+        self.assertEqual(v, "0.9.2")
 
 
 class EnforcesDelivery(unittest.TestCase):
@@ -554,7 +554,7 @@ class SessionHooks(unittest.TestCase):
         reason = self.lock()["permissionDecisionReason"]
         return json.loads(reason[reason.index("{"):reason.rindex("}") + 1])
 
-    def start(self, response="Started session local_1234"):
+    def start(self, response="Proposed. task_id: task_ab12cd34"):
         sent = self.given()
         self.assertEqual(self.call(self.START, sent), {})
         self.hook("tool", hook_event_name="PostToolUse", tool_name=self.START, tool_input=sent, tool_response=response)
@@ -646,7 +646,7 @@ class FreshSession(SessionHooks):
 
     def test_the_new_session_gets_only_the_task(self):
         sent = self.start()
-        self.assertEqual((sent["context"], sent["initiation"], sent["use_worktree"]), ("fresh", "user_asked", False))
+        self.assertEqual((sent["context"], sent["initiation"], sent["use_worktree"]), ("fresh", "own_initiative", False))
         self.assertGreaterEqual(len(sent["background"]), 80)
         self.assertIn(str(self.home / "blocks" / "s1.brief.md"), sent["prompt"])
         brief = self.brief()
@@ -673,7 +673,8 @@ class FreshSession(SessionHooks):
         self.assertEqual(self.call(self.START)["permissionDecision"], "deny")
         out = self.stop()
         self.assertIs(out["continue"], False)
-        self.assertIn("local_1234", out["stopReason"])
+        self.assertIn("click its card", out["stopReason"])
+        self.assertIn("task_ab12cd34", out["stopReason"])
 
     def test_a_start_that_fails_is_reported_as_nothing_delivered(self):
         for refused in (lambda: self.start("Refused: folder is not trusted"),
@@ -686,6 +687,12 @@ class FreshSession(SessionHooks):
             self.assertIs(out["continue"], False)
             self.assertIn("NOTHING WAS DELIVERED", out["stopReason"])
         self.assertEqual(self.call("Edit"), {})
+
+    def test_the_refusal_of_the_app_is_not_a_start(self):
+        """The live run of 2026-12-28: the app starts no session by itself on a turn that a hook continued."""
+        self.start("Start sessions only on the user's own words to you here; this turn runs an automated event, another "
+                   "session's message, or the task another session gave you. Propose the session instead, or pass its task_id")
+        self.assertIn("NOTHING WAS DELIVERED", self.stop()["stopReason"])
 
     def test_the_new_session_is_never_restarted(self):
         brief = self.start()["prompt"]
@@ -784,6 +791,15 @@ class State(SessionHooks):
         reason = self.stop(False)["reason"]
         self.assertIn("no successful git commit", reason)
         self.assertIn("no successful git push", reason)
+
+    def test_a_command_of_a_subagent_counts(self):
+        for response, lie in (({"stdout": "ok"}, False), (None, True)):
+            event = {"hook_event_name": "PostToolUse", "tool_response": response} if response else \
+                {"hook_event_name": "PostToolUseFailure", "error": "rejected"}
+            self.hook("tool", tool_name="Bash", tool_input={"command": "git push origin x"}, agent_id="a1",
+                      agent_type="haiku-worker", **event)
+            self.answer("I pushed it.")
+            self.assertEqual("reason" in self.stop(False), lie)
 
     def test_a_push_on_a_later_line_of_the_command_counts(self):
         self.ran("cd repo\ngit push origin x", {"stdout": "ok"})
