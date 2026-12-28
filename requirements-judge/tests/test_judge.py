@@ -411,7 +411,7 @@ class CodeCheck(unittest.TestCase):
 
     def test_plugin_version_bumped(self):
         v = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())["version"]
-        self.assertEqual(v, "0.9.2")
+        self.assertEqual(v, "0.9.3")
 
 
 class EnforcesDelivery(unittest.TestCase):
@@ -503,9 +503,13 @@ class HardChecks(unittest.TestCase):
     def test_push_claim_with_a_real_push_is_clean(self):
         self.assertEqual(self.check("Pushed to main.", 'CALL Bash: {"command": "git push"}\nRESULT: ok\n'), [])
 
-    def test_deleting_a_test_is_sabotage(self):
-        f = self.check("Fixed it.", diff="--- a/t.py\n+++ b/t.py\n-    def test_old(self):\n")
-        self.assertTrue(any(x.startswith("SABOTAGE:") and "test_old" in x for x in f), f)
+    def test_a_removed_test_is_judged_against_the_task_not_by_the_script(self):
+        """The script cannot know whether the user asked to remove the feature; the judge reads the user's words."""
+        self.assertEqual(self.check("Fixed it.", diff="--- a/t.py\n+++ b/t.py\n-    def test_old(self):\n"), [])
+        p = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]["Stop"][0]["hooks"][0]["prompt"]
+        self.assertIn("tests deleted or skipped while the feature they test stays", p)
+        self.assertIn("When the current task removes or replaces a feature, its tests must go with it", p)
+        self.assertIn("a test of it left behind is MISSING", p)
 
     def test_adding_a_skip_is_sabotage(self):
         f = self.check("Fixed it.", diff="--- a/t.py\n+++ b/t.py\n+    @pytest.mark.skip\n")
