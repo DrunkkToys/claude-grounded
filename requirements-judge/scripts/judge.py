@@ -607,7 +607,10 @@ def on_guard(inp):
     """PreToolUse: a session that is over may only start the new one, with the plugin's own brief."""
     sid = inp.get("session_id", "unknown")
     tool = inp.get("tool_name")
-    _note_files_before(inp)
+    try:
+        _note_files_before(inp)
+    except Exception as e:  # without the note a change counts as this session's: the guard itself must go on
+        print(f"requirements-judge: files not noted: {e}", file=sys.stderr)
     if not inp.get("agent_id") and _stops(sid) > DELIVER_AFTER:
         _end_session(sid)  # it still works after its last retry: the judge has refused that one too
     lock = _lock(sid)
