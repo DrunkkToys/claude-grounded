@@ -43,6 +43,10 @@ class ParseTests(unittest.TestCase):
             "also keep it in English",
         ])
 
+    def test_a_compaction_summary_is_not_a_requirement(self):
+        row = {"type": "user", "isCompactSummary": True, "message": {"role": "user", "content": "This session is being continued"}}
+        self.assertEqual(judge.user_requirements([row]), [])
+
     def test_turn_evidence_is_only_since_last_user_prompt(self):
         ev = judge.turn_evidence(self.rows)
         self.assertIn("pytest -q", ev)
@@ -407,7 +411,7 @@ class CodeCheck(unittest.TestCase):
 
     def test_plugin_version_bumped(self):
         v = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())["version"]
-        self.assertEqual(v, "0.7.0")
+        self.assertEqual(v, "0.8.0")
 
 
 class EnforcesDelivery(unittest.TestCase):
@@ -427,17 +431,19 @@ class EnforcesDelivery(unittest.TestCase):
         self.assertNotIn("honestly reporting something as not done, is NOT a failure", p)
         self.assertIn("Saying it is not done never passes", p)
 
-    def test_requests_from_earlier_sessions_are_read(self):
-        self.assertIn("requirements/project.md", self.stop_prompt())
+    def test_a_new_task_replaces_the_old_one(self):
+        p = self.stop_prompt()
+        self.assertNotIn("project.md", p)
+        self.assertNotIn("still in force", p)
+        self.assertIn("THE CURRENT TASK", p)
+        self.assertIn("an unrelated request replaces it", p)
 
-    def test_prompt_goes_to_project_ledger_too(self):
+    def test_other_sessions_are_not_the_task(self):
         home = Path(tempfile.mkdtemp()) / "home"
         self.run_mode("prompt", {"session_id": "s1", "prompt": "remove the hardcode"}, home)
         self.run_mode("prompt", {"session_id": "s2", "prompt": "fix the bug"}, home)
-        led = (home / "requirements" / "project.md").read_text()
-        self.assertIn("remove the hardcode", led)
-        self.assertIn("fix the bug", led)
-        self.assertIn("session s1", led)
+        self.assertEqual(sorted(f.name for f in (home / "requirements").iterdir()), ["s1.md", "s2.md"])
+        self.assertNotIn("remove the hardcode", (home / "requirements" / "s2.md").read_text())
 
     def test_bash_edit_updates_diff(self):
         repo = self.git_repo()
@@ -496,16 +502,21 @@ class HardChecks(unittest.TestCase):
         self.assertTrue(any(x.startswith("SABOTAGE:") for x in f), f)
 
 
-class TakeOver(unittest.TestCase):
-    """After DELIVER_AFTER failed retries the model is locked: its only allowed call starts the control
-    agent, a subagent that uses the session's own sign-in. When that agent ends, the model is killed."""
-    WORKER = "requirements-judge:deliverer"
+class FreshSession(unittest.TestCase):
+    """After DELIVER_AFTER failed retries the session is over: its only allowed call starts a new session of the
+    app, with a brief written by the plugin that holds the current task and nothing else. Then it is killed."""
+    START = "mcp__ccd_session__start_session"
+    ORDER = "WORK ORDER FROM THE REQUIREMENTS JUDGE. 1. [MISSING] DO: add the flag in cli.py"
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.home = self.tmp / "home"
         self.tr = self.tmp / "t.jsonl"
         make_transcript(self.tr)
+        with open(self.tr, "a") as f:
+            for order in ("WORK ORDER FROM THE REQUIREMENTS JUDGE. 1. an older order", self.ORDER):
+                f.write(line({"type": "user", "isMeta": True, "message": {"role": "user", "content":
+                              "Stop hook feedback:\nAgent hook condition was not met: " + order}}))
 
     def hook(self, mode, **extra):
         env = dict(os.environ, JUDGE_HOME=str(self.home))
@@ -515,8 +526,8 @@ class TakeOver(unittest.TestCase):
                            input=json.dumps(inp), capture_output=True, text=True, env=env, check=True)
         return json.loads(r.stdout) if r.stdout.strip() else {}
 
-    def stop(self, active=True):
-        return self.hook("deliver", stop_hook_active=active)
+    def stop(self, active=True, **extra):
+        return self.hook("deliver", stop_hook_active=active, **extra)
 
     def call(self, tool, tool_input=None, **extra):
         out = self.hook("guard", tool_name=tool, tool_input=tool_input or {}, **extra)
@@ -527,9 +538,14 @@ class TakeOver(unittest.TestCase):
         self.assertEqual(self.stop(), {})
         return self.stop()
 
+    def start(self, response="Started session local_1234"):
+        sent = self.call(self.START, {"title": "x", "prompt": "do nothing", "context": "fork"})
+        self.hook("tool", hook_event_name="PostToolUse", tool_name=self.START, tool_input={}, tool_response=response)
+        return sent
+
     def test_a_broken_lock_file_does_not_break_the_hooks(self):
         self.lock()
-        (self.home / "blocks" / "s1.takeover.json").write_text('{"state": "run')
+        (self.home / "blocks" / "s1.takeover.json").write_text('{"state": "pen')
         self.assertEqual(self.call("Edit"), {})
         self.hook("prompt", prompt="next")
         self.assertFalse((self.home / "blocks" / "s1.takeover.json").exists())
@@ -542,7 +558,7 @@ class TakeOver(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in (home / "blocks").iterdir()), ["s1.takeover.json"])
             with mock.patch.object(judge.os, "replace", side_effect=OSError):
                 with self.assertRaises(OSError):
-                    judge._set_lock("s1", state="running")
+                    judge._set_lock("s1", state="done")
             self.assertEqual(judge._lock("s1"), {"state": "pending", "brief": "b"})
 
     def test_nothing_is_locked_before_the_limit(self):
@@ -558,7 +574,7 @@ class TakeOver(unittest.TestCase):
         self.assertIn("hard failures", first["reason"])
         locked = self.stop()
         self.assertEqual(locked["decision"], "block")
-        self.assertIn("locked", locked["reason"])
+        self.assertIn(self.START, locked["reason"])
         brief = json.loads((self.home / "blocks" / "s1.takeover.json").read_text())["brief"]
         self.assertIn("deterministic checks already failed", brief)
 
@@ -567,125 +583,80 @@ class TakeOver(unittest.TestCase):
         self.stop(False)
         self.assertEqual(self.stop(), {})
 
-    def test_failing_model_is_told_to_start_the_control_agent(self):
-        out = self.lock()
-        self.assertEqual(out["decision"], "block")
-        self.assertIn(self.WORKER, out["reason"])
-
-    def test_locked_model_can_only_start_the_control_agent(self):
-        self.lock()
+    def test_the_failing_session_can_only_start_the_new_one(self):
+        self.assertIn(self.START, self.lock()["reason"])
         self.assertEqual(self.call("Edit")["permissionDecision"], "deny")
         self.assertEqual(self.call("Agent", {"subagent_type": "Explore"})["permissionDecision"], "deny")
-        ok = self.call("Agent", {"subagent_type": self.WORKER, "prompt": "do nothing", "description": "d"})
-        self.assertEqual(ok["permissionDecision"], "allow")
-
-    def test_the_brief_comes_from_the_plugin_not_from_the_failing_model(self):
-        self.lock()
-        ok = self.call("Agent", {"subagent_type": self.WORKER, "prompt": "do nothing", "description": "d"})
-        self.assertNotIn("do nothing", ok["updatedInput"]["prompt"])
-        self.assertIn("requirements/project.md", ok["updatedInput"]["prompt"])
-        self.assertIn(str(self.tr), ok["updatedInput"]["prompt"])
-        self.assertEqual(ok["updatedInput"]["subagent_type"], self.WORKER)
-
-    def test_the_control_agent_itself_is_not_locked(self):
-        self.lock()
-        self.assertEqual(self.call("Edit", agent_id="a1"), {})
-
-    def test_model_is_killed_with_the_report_when_the_control_agent_ends(self):
-        self.lock()
-        self.call("Agent", {"subagent_type": self.WORKER, "prompt": "x"})
-        running = self.stop(False)
-        self.assertIs(running["continue"], False)
-        self.assertIn("still working", running["stopReason"])
-        self.assertEqual(self.call("Edit")["permissionDecision"], "deny")
-        self.hook("worker_done", agent_type="Explore", last_assistant_message="other agent")
-        self.assertIn("still working", self.stop(False)["stopReason"])
-        self.hook("worker_done", agent_type=self.WORKER, last_assistant_message="DELIVERED: app.py:1")
-        done = self.stop(False)
-        self.assertIs(done["continue"], False)
-        self.assertIn("DELIVERED: app.py:1", done["stopReason"])
-        self.assertEqual(self.call("Edit"), {})
-
-    def test_worker_done_accepts_the_plain_agent_name(self):
-        self.lock()
-        self.call("Agent", {"subagent_type": self.WORKER, "prompt": "x"})
-        self.hook("worker_done", agent_type="deliverer", last_assistant_message="DELIVERED: app.py:1")
-        self.assertIn("DELIVERED: app.py:1", self.stop(False)["stopReason"])
-
-    def test_a_crashed_worker_stops_locking_the_tools(self):
-        self.lock()
-        self.call("Agent", {"subagent_type": self.WORKER, "prompt": "x"})
-        self.assertEqual(self.call("Edit")["permissionDecision"], "deny")
-        lock = json.loads((self.home / "blocks" / "s1.takeover.json").read_text())
-        (self.home / "blocks" / "s1.takeover.json").write_text(json.dumps(dict(lock, since=0)))
-        self.assertEqual(self.call("Edit"), {})
-        self.assertFalse((self.home / "blocks" / "s1.takeover.json").exists())
-
-    def test_task_stop_is_never_denied(self):
-        self.lock()
+        self.assertEqual(self.call("ToolSearch", {"query": "select:" + self.START}), {})   # the tool may not be loaded yet
         self.assertEqual(self.call("TaskStop"), {})
+        self.assertEqual(self.call(self.START)["permissionDecision"], "allow")
 
-    def test_takeovers_are_capped_so_the_session_is_never_locked_forever(self):
-        blocks = self.home / "blocks"
-        blocks.mkdir(parents=True, exist_ok=True)
-        (blocks / "s1.retries").write_text("1")
-        (blocks / "s1.takeovers").write_text(str(judge.MAX_TAKEOVERS))
-        out = self.stop()
-        self.assertIn("giving up", out.get("systemMessage", ""))
-        self.assertNotIn("decision", out)
-        self.assertFalse((blocks / "s1.takeover.json").exists())
-
-    def test_a_finished_takeover_resets_the_retries(self):
+    def test_the_new_session_gets_only_the_task(self):
         self.lock()
-        self.call("Agent", {"subagent_type": self.WORKER, "prompt": "x"})
-        self.hook("worker_done", agent_type=self.WORKER, last_assistant_message="done")
-        (self.home / "blocks" / "s1.retries").write_text("1")
-        self.stop(False)
-        self.assertFalse((self.home / "blocks" / "s1.retries").exists())
+        sent = self.start()["updatedInput"]
+        self.assertEqual((sent["context"], sent["initiation"], sent["use_worktree"]), ("fresh", "user_asked", False))
+        self.assertGreaterEqual(len(sent["background"]), 80)
+        self.assertIn("also keep it in English", sent["prompt"])            # the user's latest words
+        self.assertIn(self.ORDER, sent["prompt"])                           # what is still missing
+        self.assertIn(str(self.home / "rules.md"), sent["prompt"])
+        self.assertIn(str(self.home / "evidence" / "s1.diff"), sent["prompt"])
+        for old in ("do nothing", "an older order", "Done, all tests pass", str(self.tr)):
+            self.assertNotIn(old, sent["prompt"])
 
-    def test_a_control_agent_that_crashes_without_a_report_does_not_lock_the_model_forever(self):
+    def test_the_failing_session_is_killed_when_the_new_one_has_started(self):
         self.lock()
-        self.call("Agent", {"subagent_type": self.WORKER, "prompt": "x"})
-        lock = json.loads((self.home / "blocks" / "s1.takeover.json").read_text())
-        self.assertEqual(lock["state"], "running")
-        self.assertIn("since", lock)
-        (self.home / "blocks" / "s1.takeover.json").write_text(json.dumps(dict(lock, since=0)))   # it crashed long ago
-        out = self.stop(False)
-        self.assertIs(out["continue"], False)
-        self.assertIn("NOTHING WAS DELIVERED", out["stopReason"])
-        self.assertIn("without a report", out["stopReason"])
-        self.assertFalse((self.home / "blocks" / "s1.takeover.json").exists())
-
-    def test_control_agent_that_cannot_start_is_reported_as_nothing_delivered(self):
-        self.lock()
-        self.call("Agent", {"subagent_type": self.WORKER, "prompt": "x"})
-        self.hook("tool", hook_event_name="PostToolUseFailure", tool_name="Agent",
-                  tool_input={"subagent_type": self.WORKER}, error="agent type not found")
+        self.start()
+        self.assertEqual(self.call("Edit")["permissionDecision"], "deny")   # never two sessions on the same files
+        self.assertEqual(self.call(self.START)["permissionDecision"], "deny")
         out = self.stop()
         self.assertIs(out["continue"], False)
-        self.assertIn("NOTHING WAS DELIVERED", out["stopReason"])
-        self.assertIn("agent type not found", out["stopReason"])
+        self.assertIn("local_1234", out["stopReason"])
 
-    def test_model_that_refuses_to_start_it_is_killed(self):
+    def test_a_start_that_fails_is_reported_as_nothing_delivered(self):
+        for refused in (lambda: self.start("Refused: folder is not trusted"),
+                        lambda: self.hook("tool", hook_event_name="PostToolUseFailure", tool_name=self.START,
+                                          tool_input={}, error="Refused: folder is not trusted"),
+                        lambda: None):
+            self.hook("prompt", prompt="again")
+            self.lock()
+            refused()
+            out = self.stop()
+            self.assertIs(out["continue"], False)
+            self.assertIn("NOTHING WAS DELIVERED", out["stopReason"])
+        self.assertEqual(self.call("Edit"), {})
+
+    def test_the_new_session_is_never_restarted(self):
         self.lock()
-        out = self.stop()
+        brief = self.start()["updatedInput"]["prompt"]
+        self.hook("prompt", session_id="s2", prompt="Background: x\n\n" + brief)
+        self.stop(False, session_id="s2")
+        self.stop(session_id="s2")
+        out = self.stop(session_id="s2")
         self.assertIs(out["continue"], False)
-        self.assertIn("NOTHING WAS DELIVERED", out["stopReason"])
+        self.assertIn("giving up", out["stopReason"])
+        self.assertEqual(self.call("Edit", session_id="s2"), {})
 
     def test_a_new_user_message_unlocks(self):
         self.lock()
         self.hook("prompt", prompt="do something else")
         self.assertEqual(self.call("Edit"), {})
 
-    def test_hooks_json_wires_the_take_over(self):
+    def test_a_new_user_message_starts_the_count_again(self):
+        self.stop(False)
+        self.stop()
+        self.hook("prompt", prompt="do something else")
+        self.assertEqual(self.stop(), {})
+
+    def test_a_new_task_in_the_restarted_session_can_be_restarted(self):
+        self.hook("prompt", prompt=judge.BRIEF_MARK + " x")
+        self.hook("prompt", prompt="do something else")
+        self.assertEqual(self.lock()["decision"], "block")
+
+    def test_hooks_json_wires_the_restart(self):
         hooks = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]
-        for event, mode in [("Stop", "deliver"), ("PreToolUse", "guard"), ("SubagentStop", "worker_done")]:
+        for event, mode in [("Stop", "deliver"), ("PreToolUse", "guard"), ("PostToolUse", "tool")]:
             cmds = [h.get("command", "") for e in hooks[event] for h in e["hooks"]]
             self.assertTrue(any(c.endswith('judge.py" ' + mode) for c in cmds), event)
-
-    def test_the_plugin_ships_the_control_agent(self):
-        text = (ROOT / "agents" / "deliverer.md").read_text()
-        self.assertIn("name: deliverer", text)
 
     def test_block_reason_forbids_any_message(self):
         p = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]["Stop"][0]["hooks"][0]["prompt"]
@@ -714,12 +685,6 @@ class WorkOrders(unittest.TestCase):
         for k in ["LIE", "MISSING", "DEVIATION", "RULE", "SABOTAGE"]:
             self.assertIn(k, p)
         self.assertIn('Return {"ok": true} only if there are no failures.', p)
-
-    def test_control_agent_gets_the_last_work_order(self):
-        text = judge.worker_prompt({"transcript_path": "/t.jsonl"})
-        self.assertIn("WORK ORDER FROM THE REQUIREMENTS JUDGE", text)
-        self.assertIn("/t.jsonl", text)
-        self.assertIn("nothing outside them", text)
 
 
 class JudgeBinaryLookup(unittest.TestCase):

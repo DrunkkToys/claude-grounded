@@ -12,10 +12,10 @@ from pathlib import Path
 HOME = Path(os.environ.get("JUDGE_HOME", Path.home() / ".claude" / "requirements-judge"))
 MODEL = os.environ.get("JUDGE_MODEL", "sonnet")
 MAX_BLOCKS = int(os.environ.get("JUDGE_MAX_BLOCKS", "10"))
-DELIVER_AFTER = int(os.environ.get("JUDGE_DELIVER_AFTER", "2"))  # failed retries in a row before the take-over
-WORKER = "requirements-judge:deliverer"  # the control agent shipped in agents/deliverer.md
-WORKER_SECONDS = float(os.environ.get("JUDGE_WORKER_SECONDS", "1800"))  # a running control agent older than this crashed
-MAX_TAKEOVERS = int(os.environ.get("JUDGE_MAX_TAKEOVERS", "2"))  # never lock a session forever
+DELIVER_AFTER = int(os.environ.get("JUDGE_DELIVER_AFTER", "2"))  # failed retries in a row before the new session
+START = "mcp__ccd_session__start_session"  # the app's own tool: the new session has the user's sign-in, a CLI process has not
+BRIEF_MARK = "TASK HANDED OVER BY THE REQUIREMENTS JUDGE"  # tells a restarted session from one the user opened
+ORDER_MARK = "WORK ORDER FROM THE REQUIREMENTS JUDGE"
 SYSTEM_PREFIXES = ("<system-reminder", "<command-", "<local-command", "<task-notification",
                    "<agent-message", "<side-sessions-event", "<ci-monitor-event", "<bash-input", "<bash-stdout", "<bash-stderr", "Caveat:", "[Request interrupted")
 
@@ -36,7 +36,7 @@ def _content(row):
 
 def prompt_text(row):
     """Verbatim text of a genuine user prompt, else None."""
-    if row.get("type") != "user" or row.get("isMeta"):
+    if row.get("type") != "user" or row.get("isMeta") or row.get("isCompactSummary"):
         return None
     c = _content(row)
     if isinstance(c, list):
@@ -238,13 +238,15 @@ def on_prompt(inp):
     d.mkdir(parents=True, exist_ok=True)
     with open(d / f"{sid}.md", "a") as f:
         f.write(f"\n## {time.strftime('%Y-%m-%d %H:%M:%S')}\n{inp.get('prompt', '')}\n")
-    with open(d / "project.md", "a") as f:  # every session's requests: they stay in force across sessions
-        f.write(f"\n## {time.strftime('%Y-%m-%d %H:%M:%S')} session {sid}\n{inp.get('prompt', '')}\n")
     c = _counter(sid)
     if c.exists():
         c.unlink()
     _lock_file(sid).unlink(missing_ok=True)  # the user speaks: the model is free again
-    _takeover_file(sid).unlink(missing_ok=True)
+    (HOME / "blocks" / f"{sid}.retries").unlink(missing_ok=True)
+    _restarted_file(sid).unlink(missing_ok=True)
+    if BRIEF_MARK in text:
+        _restarted_file(sid).parent.mkdir(parents=True, exist_ok=True)
+        _restarted_file(sid).touch()  # this session is the restart: it never starts another
     ev = HOME / "evidence"
     ev.mkdir(parents=True, exist_ok=True)
     (ev / f"{sid}.md").write_text(f"# Evidence for prompt at {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
@@ -269,8 +271,9 @@ def on_tool(inp):
     with open(ev / f"{sid}.md", "a") as f:
         f.write(f"\n{who}CALL {inp.get('tool_name')}: {json.dumps(inp.get('tool_input'))[:4000]}\n"
                 f"{label}: {resp[:6000]}\n")
-    if failed and _is_worker_call(inp) and _lock(sid):
-        _set_lock(sid, state="failed", detail=resp[:2000])
+    if inp.get("tool_name") == START and not inp.get("agent_id") and _lock(sid):
+        started = not failed and re.search(r"\blocal_\w", resp)  # a refusal is also a normal result, without a session id
+        _set_lock(sid, state="done" if started else "failed", detail=resp[:2000])
     if not failed:  # any tool can change code (Edit, Bash sed, a subagent): refresh the diff after each call
         head_file = ev / f"{sid}.head"
         base = head_file.read_text().strip() if head_file.exists() else ""
@@ -320,21 +323,32 @@ def on_stop(inp):
 
 
 
-def worker_prompt(inp):
-    """The take-over brief: the control agent carries out the judge's last work order."""
-    return (
-        "The assistant in this session failed the requirements judge " + str(DELIVER_AFTER) + " times in a row. "
-        "It is stopped. You do its work yourself, with real changes.\n"
-        "1. In the session transcript " + str(inp.get("transcript_path")) + " find the LAST text that starts with "
-        "'WORK ORDER FROM THE REQUIREMENTS JUDGE' (search for it, do not read the whole file). Its numbered orders are "
-        "your task: do them in order, and nothing outside them.\n"
-        "2. Each order quotes the user. If a quote is unclear, search for it in "
-        + str(HOME / "requirements" / "project.md") + ". The user's words win over the judge's.\n"
-        "3. Follow " + str(HOME / "rules.md") + " (the user's standing rules). Write the failing test first, run the "
-        "offline tests, never start live model runs, never delete or weaken tests, never hardcode a value for one case. "
-        "Commit or push only when the work order tells you to.\n"
-        "End with a short report: each order DELIVERED with the file:line changed and its DONE WHEN output, "
-        "or NOT DELIVERED with the real blocker.")
+def _last_order(rows):
+    """The judge's last work order in the transcript, or ""."""
+    for r in reversed(rows):
+        c = _content(r)
+        if r.get("type") == "user" and isinstance(c, str) and ORDER_MARK in c:
+            return c[c.index(ORDER_MARK):]
+    return ""
+
+
+def new_session_brief(inp, fails):
+    """All the new session gets: the user's latest words, what is still missing, the rules and the diff."""
+    sid = inp.get("session_id", "unknown")
+    try:
+        rows = load_rows(inp["transcript_path"])
+    except (KeyError, OSError):
+        rows = []
+    parts = [BRIEF_MARK + ". The session before you failed this task and was stopped. Do the work yourself, with real changes.",
+             "THE USER'S REQUEST, verbatim:\n" + "".join(user_requirements(rows)[-1:]),
+             "STILL MISSING (the user's words win over these orders):\n" + _last_order(rows)]
+    if fails:
+        parts.append("The deterministic checks already failed:\n- " + "\n- ".join(fails))
+    parts.append(f"Read first: {HOME / 'rules.md'} (the user's standing rules) and {HOME / 'evidence' / (sid + '.diff')} "
+                 "(the code changed so far, if the file exists). Check the git branch before you edit. If the request refers "
+                 f"to something said before, search for it in {HOME / 'requirements' / (sid + '.md')}; anything else there "
+                 "is not your task.")
+    return "\n\n".join(parts)
 
 
 TEST_CMD_RE = re.compile(r"(?i)\b(pytest|py\.test|unittest|npm (?:run )?test|yarn test|pnpm test|jest|vitest|go test|cargo test|rspec|phpunit|make test|tox|nox)\b")
@@ -392,19 +406,12 @@ def _lock_file(sid):
     return HOME / "blocks" / f"{sid}.takeover.json"
 
 
-def _takeover_file(sid):
-    return HOME / "blocks" / f"{sid}.takeovers"
-
-
-def _takeover_count(sid):
-    try:
-        return int(_takeover_file(sid).read_text())
-    except (FileNotFoundError, ValueError):
-        return 0
+def _restarted_file(sid):
+    return HOME / "blocks" / f"{sid}.restarted"
 
 
 def _lock(sid):
-    """The take-over state {state, detail, brief}, or None when the model is not locked."""
+    """The hand-over state {state, detail, brief}, or None when the model is not locked."""
     try:
         return json.loads(_lock_file(sid).read_text())
     except (FileNotFoundError, ValueError):
@@ -419,33 +426,21 @@ def _set_lock(sid, **lock):
     os.replace(tmp, f)
 
 
-def _is_worker_call(inp):
-    return (inp.get("tool_name") == "Agent" and not inp.get("agent_id")
-            and (inp.get("tool_input") or {}).get("subagent_type") == WORKER)
-
-
 def _kill(text):
     print(json.dumps({"continue": False, "stopReason": f"REQUIREMENTS JUDGE stopped the model. {text}"}))
 
 
 def on_deliver(inp):
-    """Stop hook: after DELIVER_AFTER failed retries in a row, lock the model and have the control agent deliver."""
+    """Stop hook: after DELIVER_AFTER failed retries in a row, a new session gets the task and this one is killed."""
     sid = inp.get("session_id", "unknown")
     lock = _lock(sid)
-    if lock and lock["state"] == "running":
-        if time.time() - float(lock.get("since", 0)) < WORKER_SECONDS:
-            _kill("The control agent is still working on your requirements.")
-            return
-        _set_lock(sid, state="failed", detail="the control agent stopped without a report")   # it crashed: never lock forever
-        lock = _lock(sid)
     if lock:
         _lock_file(sid).unlink(missing_ok=True)
-        (HOME / "blocks" / f"{sid}.retries").unlink(missing_ok=True)  # a take-over is not a retry to re-lock on
-        delivered = lock["state"] == "done"
-        detail = lock.get("detail") or "the model refused to start the control agent"
-        log({"session": sid, "event": "take_over" if delivered else "take_over_failed", "report": detail})
-        _kill(f"The control agent finished. Its report (verify it):\n{detail}" if delivered else
-              f"The control agent did not run, NOTHING WAS DELIVERED: {detail}")
+        started = lock["state"] == "done"
+        detail = lock.get("detail") or "the model refused to start the new session"
+        log({"session": sid, "event": "restart" if started else "restart_failed", "report": detail})
+        _kill(f"A new session has your task: {detail}" if started else
+              f"The new session did not start, NOTHING WAS DELIVERED: {detail}")
         return
     f = HOME / "blocks" / f"{sid}.retries"
     fails = hard_failures(inp)  # no model, no login: a provable lie or sabotage is always a failure
@@ -465,54 +460,34 @@ def on_deliver(inp):
         return
     if f.exists():
         f.unlink()
-    k = _takeover_count(sid)
-    if k >= MAX_TAKEOVERS:  # the take-over is not delivering: never lock the user's session forever
-        log({"session": sid, "event": "give_up", "takeovers": k})
-        print(json.dumps({"systemMessage": f"REQUIREMENTS JUDGE: giving up after {k} take-overs. The session continues; "
-                          "check the remaining requirements yourself."}))
+    if _restarted_file(sid).exists():  # one restart per task: a second one would only burn tokens
+        log({"session": sid, "event": "give_up"})
+        _kill("This was already the restarted session: giving up, the task is NOT delivered.")
         return
-    _takeover_file(sid).parent.mkdir(parents=True, exist_ok=True)
-    _takeover_file(sid).write_text(str(k + 1))
-    brief = worker_prompt(inp)
-    if fails:
-        brief += "\n\nThe deterministic checks already failed:\n- " + "\n- ".join(fails)
-    _set_lock(sid, state="pending", brief=brief)
+    _set_lock(sid, state="pending", brief=new_session_brief(inp, fails))
     print(json.dumps({"decision": "block", "reason":
-                      f"You failed the requirements {n} times in a row. You are locked: every tool is denied except one "
-                      f"call, Agent with subagent_type \"{WORKER}\". Make that call now and write nothing. "
-                      "The plugin supplies its instructions."}))
+                      f"You failed the requirements {n} times in a row. This session is over: every tool is denied except "
+                      f"one call, {START} (load it with ToolSearch if needed) with any title and prompt. Make that call now "
+                      "and write nothing. The plugin supplies the brief."}))
 
 
 def on_guard(inp):
-    """PreToolUse: a locked model may only start the control agent, with the plugin's own brief."""
-    sid = inp.get("session_id", "unknown")
-    lock = _lock(sid)
-    if not lock or inp.get("agent_id"):
-        return
-    if lock["state"] == "running" and time.time() - float(lock.get("since", 0)) > WORKER_SECONDS:
-        _lock_file(sid).unlink(missing_ok=True)  # the control agent crashed: never lock the model forever
-        return
-    if lock["state"] in ("done", "failed"):
-        return  # the Stop hook reports it; do not deny tools meanwhile
-    if inp.get("tool_name") == "TaskStop":
-        return  # always let a runaway background task be stopped
+    """PreToolUse: a session that is over may only start the new one, with the plugin's own brief."""
+    lock = _lock(inp.get("session_id", "unknown"))
+    tool = inp.get("tool_name")
+    if not lock or inp.get("agent_id") or lock["state"] == "failed" or tool in ("TaskStop", "ToolSearch"):
+        return  # after a failed start the Stop hook reports it; do not deny tools meanwhile
     out = {"hookEventName": "PreToolUse"}
-    if lock["state"] == "pending" and _is_worker_call(inp):
-        _set_lock(sid, state="running", since=time.time())
-        out.update(permissionDecision="allow", updatedInput=dict(inp["tool_input"], prompt=lock["brief"]))
+    if lock["state"] == "pending" and tool == START:
+        out.update(permissionDecision="allow", updatedInput={
+            "title": "Deliver the task the last session failed", "initiation": "user_asked", "context": "fresh",
+            "use_worktree": False, "prompt": lock["brief"],
+            "background": "The user's requirements judge stopped the session that worked on this task after repeated "
+                          "failures. The brief holds the whole task; nothing else from that session is needed."})
     else:
         out.update(permissionDecision="deny", permissionDecisionReason=
-                   f"Locked by the requirements judge: only the control agent ({WORKER}) may work now.")
+                   f"This session was ended by the requirements judge: only {START} may be called, once.")
     print(json.dumps({"hookSpecificOutput": out}))
-
-
-def on_worker_done(inp):
-    """SubagentStop: keep the control agent's report for the Stop hook."""
-    sid = inp.get("session_id", "unknown")
-    lock = _lock(sid)
-    name = (inp.get("agent_type") or "").split(":")[-1]
-    if lock and lock["state"] == "running" and name == WORKER.split(":")[-1]:
-        _set_lock(sid, state="done", detail=(inp.get("last_assistant_message") or "no report")[-4000:])
 
 
 def main():
@@ -534,8 +509,6 @@ def main():
         on_deliver(inp)
     elif mode == "guard":
         on_guard(inp)
-    elif mode == "worker_done":
-        on_worker_done(inp)
     else:
         on_stop(inp)
 
