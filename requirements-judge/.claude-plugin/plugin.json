@@ -1,7 +1,7 @@
 {
   "name": "requirements-judge",
-  "version": "1.0.0",
-  "description": "Records what you asked and what really ran. When Claude claims passing tests, a commit or a push that did not happen, it is sent back once; then the session ends and a new one is offered with only your task.",
+  "version": "0.9.9",
+  "description": "Independent judge checks every turn against the user's verbatim requirements and CLAUDE.md rules; refuses to stop on lies, missing work, unrequested designs, or broken rules.",
   "keywords": [
     "judge",
     "requirements",
