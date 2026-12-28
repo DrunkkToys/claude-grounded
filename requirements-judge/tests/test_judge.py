@@ -411,7 +411,7 @@ class CodeCheck(unittest.TestCase):
 
     def test_plugin_version_bumped(self):
         v = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())["version"]
-        self.assertEqual(v, "0.9.3")
+        self.assertEqual(v, "0.9.4")
 
 
 class EnforcesDelivery(unittest.TestCase):
@@ -831,6 +831,71 @@ class State(SessionHooks):
         self.assertIn("requirements-judge/state/<session_id>.md", p)
         self.assertIn("Never repeat an order", p)
         self.assertNotIn("Claims about things not run this turn are lies", p)
+
+
+class TwoSessionsInOneFolder(SessionHooks):
+    """The live run of 2026-12-28: a session was called a saboteur for what another one did in the same folder."""
+
+    def setUp(self):
+        super().setUp()
+        for args in (["init", "-q"], ["config", "user.email", "t@t"], ["config", "user.name", "t"]):
+            self.git(*args)
+        for name in ("a.py", "b.py"):
+            (self.tmp / name).write_text("x = 1\n")
+        (self.tmp / ".gitignore").write_text("home\nt.jsonl\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "start")
+        for sid in ("s1", "s2"):
+            self.hook("prompt", session_id=sid, prompt="work")
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.tmp), *args], check=True, capture_output=True)
+
+    def edits(self, sid, name, text, commit=False, id="t1"):
+        call = {"session_id": sid, "tool_name": "Bash", "tool_input": {"command": "x"}, "tool_use_id": id}
+        self.hook("guard", **call)
+        (self.tmp / name).write_text(text)
+        if commit:
+            self.git("add", "-A")
+            self.git("commit", "-qm", "x")
+        self.hook("tool", hook_event_name="PostToolUse", tool_response="ok", **call)
+
+    def diff(self, sid="s1"):
+        return (self.home / "evidence" / f"{sid}.diff").read_text()
+
+    def test_what_another_session_did_is_not_mine(self):
+        self.edits("s2", "b.py", "theirs = 2\n")
+        self.edits("s2", "new.py", "theirs_too = 2\n")
+        self.edits("s2", "b.py", "theirs = 3\n", commit=True)
+        self.edits("s1", "a.py", "mine = 2\n")
+        self.assertIn("mine = 2", self.diff())
+        self.assertNotIn("theirs", self.diff())
+        self.assertNotIn("b.py", self.diff())
+
+    def test_a_line_another_session_is_still_writing_breaks_nothing(self):
+        self.edits("s2", "b.py", "theirs = 2\n")
+        with open(self.home / "owned" / "s2.jsonl", "a") as f:
+            f.write('[17000')
+        self.edits("s1", "a.py", "mine = 2\n")
+        self.assertIn("mine = 2", self.diff())
+        self.assertNotIn("theirs", self.diff())
+
+    def test_a_file_both_changed_stays_in_both_diffs(self):
+        self.edits("s2", "a.py", "theirs = 2\n")
+        self.edits("s1", "a.py", "mine = 2\n")
+        self.assertIn("mine = 2", self.diff())
+
+    def test_a_change_nobody_is_known_for_stays_mine(self):
+        (self.tmp / "b.py").write_text("late = 2\n")                         # as a background command writes it
+        self.edits("s1", "a.py", "mine = 2\n")
+        self.assertIn("late = 2", self.diff())
+
+    def test_what_another_session_did_before_my_turn_excuses_nothing(self):
+        self.edits("s2", "b.py", "theirs = 2\n", commit=True)
+        self.hook("prompt", prompt="next")
+        (self.tmp / "b.py").write_text("late = 2\n")
+        self.edits("s1", "a.py", "mine = 2\n")
+        self.assertIn("late = 2", self.diff())
 
 
 class WorkOrders(unittest.TestCase):

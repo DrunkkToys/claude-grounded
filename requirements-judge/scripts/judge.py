@@ -99,19 +99,23 @@ def final_answer(rows):
     return ""
 
 
-def repo_diff(cwd, base=None, cap=200000):
-    """Full code change since `base` (a commit sha, default HEAD), committed changes included."""
-    def git(*a):
-        try:
-            return subprocess.run(["git", "-C", cwd, *a], capture_output=True, text=True, timeout=30).stdout
-        except Exception:
-            return ""
-    if git("rev-parse", "--is-inside-work-tree").strip() != "true":
+def _git(cwd, *args):
+    try:
+        return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, timeout=30).stdout
+    except Exception:
+        return ""
+
+
+def repo_diff(cwd, base=None, cap=200000, without=()):
+    """Full code change since `base` (a commit sha, default HEAD), committed changes included, but not the files `without`."""
+    root = _git(cwd, "rev-parse", "--show-toplevel").strip()
+    if not root:
         return ""
     base = base or "HEAD"
-    s = git("status", "--short") + "\n" + git("diff", "--stat", base) + "\n" + git("diff", base)
-    for f in git("ls-files", "--others", "--exclude-standard").splitlines():
-        p = Path(cwd) / f
+    paths = ["--", "."] + [f":(exclude,literal){f}" for f in without]
+    s = _git(root, "status", "--short", *paths) + "\n" + _git(root, "diff", "--stat", base, *paths) + "\n" + _git(root, "diff", base, *paths)
+    for f in _git(root, "ls-files", "--others", "--exclude-standard", *paths).splitlines():
+        p = Path(root) / f
         try:
             if p.is_file() and p.stat().st_size <= cap:
                 s += f"\n--- new file: {f}\n" + p.read_text(errors="replace")
@@ -255,6 +259,8 @@ def on_prompt(inp):
         return  # agent hand-backs, notifications, shell echoes: not the user's requirements
     inp = dict(inp, prompt=text)
     snapshot_rules(HOME.parent.parent)
+    for left in (HOME / "owned").glob(f"{sid}.*.before"):  # calls that were denied never came back
+        left.unlink(missing_ok=True)
     d = HOME / "requirements"
     d.mkdir(parents=True, exist_ok=True)
     with open(d / f"{sid}.md", "a") as f:
@@ -279,6 +285,66 @@ def on_prompt(inp):
     (ev / f"{sid}.head").write_text(head)  # turn-start baseline for the code diff ("" outside git)
 
 
+def _base(sid):
+    """The commit the session's turn started from, or "" outside git."""
+    f = HOME / "evidence" / f"{sid}.head"
+    return f.read_text().strip() if f.exists() else ""
+
+
+def _changed_files(sid, cwd):
+    """{path: its state} of the files that differ from the start of the turn."""
+    root = _git(cwd, "rev-parse", "--show-toplevel").strip()
+    if not root:
+        return {}
+    names = _git(root, "diff", "--name-only", _base(sid) or "HEAD") + _git(root, "ls-files", "--others", "--exclude-standard")
+    out = {}
+    for name in names.splitlines():
+        try:
+            st = (Path(root) / name).stat()
+            out[name] = [st.st_mtime_ns, st.st_size]
+        except OSError:
+            out[name] = None  # deleted
+    return out
+
+
+def _before_file(inp):
+    return HOME / "owned" / f"{inp.get('session_id', 'unknown')}.{inp.get('tool_use_id', '')}.before"
+
+
+def _note_files_before(inp):
+    f = _before_file(inp)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps(_changed_files(inp.get("session_id", "unknown"), inp.get("cwd") or os.getcwd())))
+
+
+def _own_changed_files(inp):
+    """The files that changed while this call ran belong to its session."""
+    sid, f = inp.get("session_id", "unknown"), _before_file(inp)
+    if not f.exists():
+        return
+    before = json.loads(f.read_text())
+    f.unlink()
+    now = _changed_files(sid, inp.get("cwd") or os.getcwd())
+    with open(HOME / "owned" / f"{sid}.jsonl", "a") as out:
+        for name in sorted(set(before) | set(now)):
+            if before.get(name, "same as the base") != now.get(name, "same as the base"):
+                out.write(json.dumps([time.time(), name]) + "\n")
+
+
+def _files_of_others(sid):
+    """What only other sessions changed since this session's turn began. A file nobody is known for stays this session's."""
+    head = HOME / "evidence" / f"{sid}.head"
+    since = head.stat().st_mtime if head.exists() else 0
+    mine, others = set(), set()
+    for f in (HOME / "owned").glob("*.jsonl"):
+        for when, name in load_rows(f):
+            if f.stem == sid:
+                mine.add(name)
+            elif when >= since:
+                others.add(name)
+    return sorted(others - mine)
+
+
 def on_tool(inp):
     """PostToolUse: record each real tool call and its real result for the judge."""
     sid = inp.get("session_id", "unknown")
@@ -299,11 +365,10 @@ def on_tool(inp):
     if inp.get("tool_name") == START and not inp.get("agent_id") and _lock(sid):
         started = not failed and re.search(r"\btask_(?!id\b)\w", resp)  # a refusal is also a normal result, without the id of a card
         _set_lock(sid, state="done" if started else "failed", detail=resp[:2000])
+    _own_changed_files(inp)  # a command that failed may have changed files too
     if not failed:  # any tool can change code (Edit, Bash sed, a subagent): refresh the diff after each call
-        head_file = ev / f"{sid}.head"
-        base = head_file.read_text().strip() if head_file.exists() else ""
-        cwd = inp.get("cwd") or os.getcwd()
-        (ev / f"{sid}.diff").write_text(repo_diff(cwd, base=base or None))  # the code the Stop judge checks
+        diff = repo_diff(inp.get("cwd") or os.getcwd(), base=_base(sid) or None, without=_files_of_others(sid))
+        (ev / f"{sid}.diff").write_text(diff)  # the code the Stop judge checks
 
 
 def on_stop(inp):
@@ -312,10 +377,8 @@ def on_stop(inp):
     reqs = user_requirements(rows)
     if not reqs:
         return
-    head_file = HOME / "evidence" / f"{sid}.head"
-    base = head_file.read_text().strip() if head_file.exists() else ""
     prompt = build_prompt(reqs, turn_evidence(rows), final_answer(rows),
-                          repo_diff(inp.get("cwd", "."), base=base or None))
+                          repo_diff(inp.get("cwd", "."), base=_base(sid) or None, without=_files_of_others(sid)))
     try:
         verdict = parse_verdict(call_judge(prompt))
     except Exception as e:
@@ -544,6 +607,7 @@ def on_guard(inp):
     """PreToolUse: a session that is over may only start the new one, with the plugin's own brief."""
     sid = inp.get("session_id", "unknown")
     tool = inp.get("tool_name")
+    _note_files_before(inp)
     if not inp.get("agent_id") and _stops(sid) > DELIVER_AFTER:
         _end_session(sid)  # it still works after its last retry: the judge has refused that one too
     lock = _lock(sid)

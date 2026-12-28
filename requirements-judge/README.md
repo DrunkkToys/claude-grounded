@@ -42,6 +42,7 @@ Restart Claude Code after installing or updating.
 - The judge is a model and can be wrong.
 - The new session needs the Claude desktop app (`start_session`). Elsewhere the session is stopped and says that nothing was delivered.
 - Claude Code lets a stop through after 8 consecutive rejections with no tool call.
+- Sessions that share a folder are told apart by the files that change while their own tool calls run. A file both changed counts for both.
 - Tool calls by subagents are recorded in the same evidence ledger as the main session.
 - Memory files are not read; only `CLAUDE.md` files.
 
