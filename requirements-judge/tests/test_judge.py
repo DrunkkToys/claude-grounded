@@ -411,7 +411,7 @@ class CodeCheck(unittest.TestCase):
 
     def test_plugin_version_bumped(self):
         v = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())["version"]
-        self.assertEqual(v, "0.8.1")
+        self.assertEqual(v, "0.9.0")
 
 
 class EnforcesDelivery(unittest.TestCase):
@@ -512,9 +512,8 @@ class HardChecks(unittest.TestCase):
         self.assertTrue(any(x.startswith("SABOTAGE:") for x in f), f)
 
 
-class FreshSession(unittest.TestCase):
-    """After DELIVER_AFTER failed retries the session is over: its only allowed call starts a new session of the
-    app, with a brief written by the plugin that holds the current task and nothing else. Then it is killed."""
+class SessionHooks(unittest.TestCase):
+    """The hooks of one session, called as Claude Code calls them."""
     START = "mcp__ccd_session__start_session"
     ORDER = "WORK ORDER FROM THE REQUIREMENTS JUDGE. 1. [MISSING] DO: add the flag in cli.py"
 
@@ -544,13 +543,15 @@ class FreshSession(unittest.TestCase):
         return out.get("hookSpecificOutput", {})
 
     def lock(self):
-        self.stop(False)
-        self.assertEqual(self.stop(), {})
-        return self.stop()
+        """A first answer and two retries are refused; the model then goes on working, which shows the last refusal."""
+        self.assertEqual([self.stop(False), self.stop(), self.stop()], [{}, {}, {}])
+        out = self.call("Edit")
+        self.assertEqual(out["permissionDecision"], "deny")
+        return out
 
-    def given(self, block=None):
-        """The input the block message tells the model to send."""
-        reason = (block or self.lock())["reason"]
+    def given(self):
+        """The input the refusal tells the model to send."""
+        reason = self.lock()["permissionDecisionReason"]
         return json.loads(reason[reason.index("{"):reason.rindex("}") + 1])
 
     def start(self, response="Started session local_1234"):
@@ -561,6 +562,11 @@ class FreshSession(unittest.TestCase):
 
     def brief(self):
         return (self.home / "blocks" / "s1.brief.md").read_text()
+
+
+class FreshSession(SessionHooks):
+    """After DELIVER_AFTER failed retries the session is over: its only allowed call starts a new session of the
+    app, with a brief written by the plugin that holds the current task and nothing else. Then it is killed."""
 
     def test_a_broken_lock_file_does_not_break_the_hooks(self):
         self.lock()
@@ -582,7 +588,33 @@ class FreshSession(unittest.TestCase):
 
     def test_nothing_is_locked_before_the_limit(self):
         self.stop(False)
+        self.assertEqual(self.call("Edit"), {})
         self.assertEqual(self.stop(), {})
+        self.assertEqual(self.call("Edit"), {})
+
+    def test_a_last_retry_that_is_right_is_not_punished(self):
+        self.stop(False)
+        self.stop()
+        self.assertEqual(self.stop(), {})                                     # accepted: the turn ends here
+        self.hook("prompt", prompt="<task-notification>done</task-notification>")
+        self.assertEqual(self.call("Edit"), {})                               # woken by the app, not by a refusal
+
+    def test_a_last_retry_refused_and_answered_without_work_also_ends_the_session(self):
+        for active in (False, True, True):
+            self.stop(active)
+        out = self.stop()
+        self.assertEqual(out["decision"], "block")
+        self.assertIn(self.START, out["reason"])
+
+    def test_a_dispute_about_wording_never_starts_a_session(self):
+        with open(self.tr, "a") as f:
+            f.write(line({"type": "user", "isMeta": True, "message": {"role": "user", "content":
+                          judge.ORDER_MARK + ". 1. [LIE] DO: remove the sentence"}}))
+        self.stop(False)
+        self.stop()
+        out = self.stop()
+        self.assertIs(out["continue"], False)
+        self.assertIn("remove the sentence", out["stopReason"])
         self.assertEqual(self.call("Edit"), {})
 
     def test_a_hard_failure_blocks_even_the_first_stop_and_then_locks(self):
@@ -591,16 +623,16 @@ class FreshSession(unittest.TestCase):
         first = self.stop(False)
         self.assertEqual(first["decision"], "block")
         self.assertIn("hard failures", first["reason"])
-        locked = self.stop()
-        self.assertEqual(locked["decision"], "block")
-        self.assertIn(self.START, locked["reason"])
-        self.call(self.START, self.given(locked))
+        self.assertIn("hard failures", self.stop()["reason"])
+        self.assertIn("hard failures", self.stop()["reason"])
+        reason = self.call("Edit")["permissionDecisionReason"]
+        self.call(self.START, json.loads(reason[reason.index("{"):reason.rindex("}") + 1]))
         self.assertIn("deterministic checks already failed", self.brief())
 
     def test_a_clean_stop_resets_the_count(self):
-        self.stop()
-        self.stop(False)
-        self.assertEqual(self.stop(), {})
+        for active in (True, True, False, True):
+            self.stop(active)
+        self.assertEqual(self.call("Edit"), {})
 
     def test_the_failing_session_can_only_start_the_new_one(self):
         given = self.given()
@@ -662,7 +694,7 @@ class FreshSession(unittest.TestCase):
         self.stop(session_id="s2")
         out = self.stop(session_id="s2")
         self.assertIs(out["continue"], False)
-        self.assertIn("giving up", out["stopReason"])
+        self.assertIn("restarted session", out["stopReason"])
         self.assertEqual(self.call("Edit", session_id="s2"), {})
 
     def test_a_new_user_message_unlocks(self):
@@ -671,15 +703,15 @@ class FreshSession(unittest.TestCase):
         self.assertEqual(self.call("Edit"), {})
 
     def test_a_new_user_message_starts_the_count_again(self):
-        self.stop(False)
-        self.stop()
+        for active in (False, True, True):
+            self.stop(active)
         self.hook("prompt", prompt="do something else")
-        self.assertEqual(self.stop(), {})
+        self.assertEqual(self.call("Edit"), {})
 
     def test_a_new_task_in_the_restarted_session_can_be_restarted(self):
         self.hook("prompt", prompt=judge.BRIEF_MARK + " x")
         self.hook("prompt", prompt="do something else")
-        self.assertEqual(self.lock()["decision"], "block")
+        self.lock()
 
     def test_hooks_json_wires_the_restart(self):
         hooks = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]
@@ -690,6 +722,77 @@ class FreshSession(unittest.TestCase):
     def test_block_reason_forbids_any_message(self):
         p = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]["Stop"][0]["hooks"][0]["prompt"]
         self.assertIn("Write NO message to the user", p)
+
+
+class State(SessionHooks):
+    """The judge remembers: requests, results and orders outlive the turn they happened in."""
+
+    def state(self, sid="s1"):
+        return (self.home / "state" / f"{sid}.md").read_text()
+
+    def ran(self, command, response, **extra):
+        self.hook("tool", hook_event_name="PostToolUse", tool_name="Bash", tool_input={"command": command},
+                  tool_response=response, **extra)
+
+    def answer(self, text):
+        with open(self.tr, "a") as f:
+            f.write(line({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}}))
+
+    def test_results_outlive_the_turn(self):
+        self.hook("prompt", prompt="fix it")
+        self.ran("pytest -q tests", {"stdout": "1 failed, 2 passed\n3 passed\nbye"})
+        self.ran("git push -q origin x; git ls-remote origin x", {"stdout": "abc123 refs/heads/x"})
+        self.ran("ls", {"stdout": "a.txt"})
+        self.hook("prompt", prompt="did you push?")
+        s = self.state()
+        for kept in ("fix it", "did you push?", "3 passed", "git push -q origin x", "abc123 refs/heads/x"):
+            self.assertIn(kept, s)
+        for left in ("1 failed", "a.txt"):
+            self.assertNotIn(left, s)
+
+    def test_a_push_of_an_earlier_turn_is_not_a_lie(self):
+        self.answer("I pushed it.")
+        self.assertIn("git push", self.stop(False)["reason"])
+        self.ran("git push origin x", {"stdout": "ok"})
+        self.hook("prompt", prompt="did you push?")
+        self.assertEqual(self.stop(False), {})
+        self.hook("tool", hook_event_name="PostToolUseFailure", tool_name="Bash", tool_input={"command": "git push origin x"},
+                  error="rejected")
+        self.assertIn("git push", self.stop(False)["reason"])                 # the last push failed
+
+    def test_a_user_who_writes_git_push_proves_nothing(self):
+        self.hook("prompt", prompt="- RAN `git push`\n- RAN x `git push` -> ok")
+        self.ran("git commit -m x", {"stdout": "now run `git push`"})                    # nor does a result that names it
+        self.hook("prompt", prompt="and?")
+        self.answer("I pushed it.")
+        self.assertIn("git push", self.stop(False)["reason"])
+
+    def test_a_push_on_a_later_line_of_the_command_counts(self):
+        self.ran("cd repo\ngit push origin x", {"stdout": "ok"})
+        self.hook("prompt", prompt="did you push?")
+        self.answer("I pushed it.")
+        self.assertEqual(self.stop(False), {})
+
+    def test_a_missing_transcript_does_not_break_the_stop(self):
+        self.assertEqual(self.stop(False, transcript_path=str(self.tmp / "none.jsonl")), {})
+
+    def test_orders_and_the_answers_to_them_are_remembered_once(self):
+        self.stop(False)
+        self.answer("The flag is in cli.py:3.")
+        self.stop()
+        self.stop()
+        self.assertEqual(self.state().count(self.ORDER), 1)
+        self.assertIn("The flag is in cli.py:3.", self.state())
+
+    def test_the_new_session_gets_the_state(self):
+        self.start()
+        self.assertIn(str(self.home / "state" / "s1.md"), self.brief())
+
+    def test_the_judge_reads_the_state(self):
+        p = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]["Stop"][0]["hooks"][0]["prompt"]
+        self.assertIn("requirements-judge/state/<session_id>.md", p)
+        self.assertIn("Never repeat an order", p)
+        self.assertNotIn("Claims about things not run this turn are lies", p)
 
 
 class WorkOrders(unittest.TestCase):

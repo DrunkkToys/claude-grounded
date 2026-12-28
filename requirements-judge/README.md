@@ -22,7 +22,9 @@ Asking a needed question is never a failure. Saying something is not done still 
 
 The judge checks the current task only: a follow-up refines it, an unrelated request replaces it. `CLAUDE.md` rules always apply.
 
-After 2 failed retries in a row the session is over. Its only allowed call starts a new session of the desktop app, with a brief the plugin writes to a file: your latest message, the last work order, the rules and the diff. The old session is then stopped. A restarted session that fails too is stopped, never restarted.
+The judge has a state per session, `state/<session>.md`: your messages, every test run, commit and push with its result, each work order and the answer to it. It is never wiped, so work proven in an earlier message stays proven and a closed order is not given again.
+
+After 2 refused retries in a row the session is over. Its only allowed call starts a new session of the desktop app, with a brief the plugin writes to a file: your latest message, the last work order, the rules, the state and the diff. The old session is then stopped. A restarted session that fails too is stopped, never restarted; so is a session where only the wording of the report is in dispute.
 
 Ledgers live in `<project>/.claude/requirements-judge/` (self-gitignored).
 
@@ -39,7 +41,6 @@ Restart Claude Code after installing or updating.
 
 - The judge is a model and can be wrong.
 - The new session needs the Claude desktop app (`start_session`). Elsewhere the session is stopped and says that nothing was delivered.
-- The count is of retries: the Stop hooks run together, so the last retry is counted before the judge's verdict on it is known.
 - Claude Code lets a stop through after 8 consecutive rejections with no tool call.
 - Tool calls by subagents are recorded in the same evidence ledger as the main session.
 - Memory files are not read; only `CLAUDE.md` files.

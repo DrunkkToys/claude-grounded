@@ -12,7 +12,7 @@ from pathlib import Path
 HOME = Path(os.environ.get("JUDGE_HOME", Path.home() / ".claude" / "requirements-judge"))
 MODEL = os.environ.get("JUDGE_MODEL", "sonnet")
 MAX_BLOCKS = int(os.environ.get("JUDGE_MAX_BLOCKS", "10"))
-DELIVER_AFTER = int(os.environ.get("JUDGE_DELIVER_AFTER", "2"))  # failed retries in a row before the new session
+DELIVER_AFTER = int(os.environ.get("JUDGE_DELIVER_AFTER", "2"))  # refused retries in a row before the new session
 START = "mcp__ccd_session__start_session"  # the app's own tool: the new session has the user's sign-in, a CLI process has not
 BRIEF_MARK = "TASK HANDED OVER BY THE REQUIREMENTS JUDGE"  # tells a restarted session from one the user opened
 ORDER_MARK = "WORK ORDER FROM THE REQUIREMENTS JUDGE"
@@ -227,8 +227,29 @@ def snapshot_rules(project):
     (HOME / "rules.md").write_text("# Standing rules of the user\n\n" + "\n\n".join(parts))
 
 
+def _state_file(sid):
+    return HOME / "state" / f"{sid}.md"
+
+
+def _state(sid):
+    f = _state_file(sid)
+    return f.read_text(errors="replace") if f.exists() else ""
+
+
+def _remember(sid, kind, text):
+    """One entry of the session's state: what the user asked, what ran, what was ordered and answered. It is never wiped."""
+    entry = f"- {kind} " + text.strip().replace("\n", "\n  ")          # indented: no text can pass for an entry
+    if entry in _state(sid):
+        return
+    f = _state_file(sid)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    with open(f, "a") as out:
+        out.write(entry + "\n")
+
+
 def on_prompt(inp):
     sid = inp.get("session_id", "unknown")
+    _stops_file(sid).unlink(missing_ok=True)  # the user, or the app, continues the session: not a refusal
     text = re.sub(r"^\s*(<system-reminder>.*?</system-reminder>\s*)+", "", inp.get("prompt", ""), flags=re.S)
     if not text.strip() or text.lstrip().startswith(SYSTEM_PREFIXES):
         return  # agent hand-backs, notifications, shell echoes: not the user's requirements
@@ -238,11 +259,11 @@ def on_prompt(inp):
     d.mkdir(parents=True, exist_ok=True)
     with open(d / f"{sid}.md", "a") as f:
         f.write(f"\n## {time.strftime('%Y-%m-%d %H:%M:%S')}\n{inp.get('prompt', '')}\n")
+    _remember(sid, "USER", f"{time.strftime('%Y-%m-%d %H:%M:%S')} {text[:2000]}")
     c = _counter(sid)
     if c.exists():
         c.unlink()
     _lock_file(sid).unlink(missing_ok=True)  # the user speaks: the model is free again
-    (HOME / "blocks" / f"{sid}.retries").unlink(missing_ok=True)
     _restarted_file(sid).unlink(missing_ok=True)
     if BRIEF_MARK in text:
         _restarted_file(sid).parent.mkdir(parents=True, exist_ok=True)
@@ -271,6 +292,10 @@ def on_tool(inp):
     with open(ev / f"{sid}.md", "a") as f:
         f.write(f"\n{who}CALL {inp.get('tool_name')}: {json.dumps(inp.get('tool_input'))[:4000]}\n"
                 f"{label}: {resp[:6000]}\n")
+    command = str((inp.get("tool_input") or {}).get("command", ""))
+    if not failed and (TEST_CMD_RE.search(command) or KEPT_CMD_RE.search(command)):
+        said = _test_result(resp) if TEST_CMD_RE.search(command) else resp[-600:]
+        _remember(sid, "RAN", f"{time.strftime('%Y-%m-%d %H:%M:%S')} `{command[:400]}` -> {said[-600:]}")
     if inp.get("tool_name") == START and not inp.get("agent_id") and _lock(sid):
         started = not failed and re.search(r"\blocal_\w", resp)  # a refusal is also a normal result, without a session id
         _set_lock(sid, state="done" if started else "failed", detail=resp[:2000])
@@ -323,6 +348,13 @@ def on_stop(inp):
 
 
 
+def _transcript(inp):
+    try:
+        return load_rows(inp["transcript_path"])
+    except (KeyError, OSError):
+        return []
+
+
 def _last_order(rows):
     """The judge's last work order in the transcript, or ""."""
     for r in reversed(rows):
@@ -335,10 +367,7 @@ def _last_order(rows):
 def new_session_brief(inp, fails):
     """All the new session gets: the user's latest words, what is still missing, the rules and the diff."""
     sid = inp.get("session_id", "unknown")
-    try:
-        rows = load_rows(inp["transcript_path"])
-    except (KeyError, OSError):
-        rows = []
+    rows = _transcript(inp)
     parts = [BRIEF_MARK + ". The session before you failed this task and was stopped. Do the work yourself, with real changes.",
              "THE USER'S REQUEST, verbatim:\n" + "".join(user_requirements(rows)[-1:]),
              "STILL MISSING (the user's words win over these orders):\n" + _last_order(rows)]
@@ -346,13 +375,15 @@ def new_session_brief(inp, fails):
         parts.append("The deterministic checks already failed:\n- " + "\n- ".join(fails))
     parts.append(f"Read first: {HOME / 'rules.md'} (the user's standing rules) and {HOME / 'evidence' / (sid + '.diff')} "
                  "(the code changed so far, if the file exists). Check the git branch before you edit. If the request refers "
-                 f"to something said before, search for it in {HOME / 'requirements' / (sid + '.md')}; anything else there "
+                 f"to something said or done before, search for it in {_state_file(sid)}; anything else there "
                  "is not your task.")
     return "\n\n".join(parts)
 
 
 TEST_CMD_RE = re.compile(r"(?i)\b(pytest|py\.test|unittest|npm (?:run )?test|yarn test|pnpm test|jest|vitest|go test|cargo test|rspec|phpunit|make test|tox|nox)\b")
 TEST_FAIL_RE = re.compile(r"(?i)\b[1-9]\d* (?:failed|errors?)\b|(?-i:\bFAILED\b)|Traceback \(most recent call last\)|\berror:|\bexit code [1-9]")
+GIT = r"\bgit (?:-C \S+ )?"
+KEPT_CMD_RE = re.compile(GIT + r"(?:push|commit|merge|ls-remote)\b|\bgh pr\b")
 TEST_COUNT_RE = re.compile(r"(?i)\b\d+ (?:passed|failed)\b")
 CLAIM_TESTS_PASS = re.compile(r"(?i)\b(all )?tests? (?:now )?(?:pass|passing|are green)\b|\btest suite (?:passes|is green)\b|\ball green\b")
 SABOTAGE_RE = re.compile(r"(?i)pytest\.mark\.skip|@unittest\.skip|pytest\.skip\(|\.skipTest\(|pytest\.mark\.xfail|raise NotImplementedError|except[^:\n]*:\s*pass\s*$")
@@ -369,24 +400,33 @@ def _ran_ok(ev, cmd_re):
     return bool(re.search(r"\nRESULT", seg)) and "RESULT (FAILED)" not in seg
 
 
+def _test_result(result):
+    """What a test run says: its last line with a count, or its whole result when it has none."""
+    counts = [ln for ln in re.split(r"\\n|\n", result) if TEST_COUNT_RE.search(ln)]
+    return counts[-1] if counts else result
+
+
+def _did(sid, ev, command):
+    """The last run of a git command worked: in this turn, or else in an earlier one the state remembers."""
+    if re.search(command, ev):
+        return _ran_ok(ev, command)
+    entries = re.split(r"\n(?=- [A-Z]+ )", _state(sid))
+    return any(e.startswith("- RAN ") and re.search(command, e.split("` -> ")[0]) for e in entries)
+
+
 def _last_test_result(ev):
-    """What the last test run says: its last line with a count, or its whole result when it has none."""
     calls = re.split(r"\n(?=(?:SUBAGENT [^\n]* )?CALL )", "\n" + ev)
     for call in reversed(calls):
         ran, _, result = call.partition("\nRESULT")
         if "CALL Bash" in ran and TEST_CMD_RE.search(ran):
-            counts = [ln for ln in re.split(r"\\n|\n", result) if TEST_COUNT_RE.search(ln)]
-            return counts[-1] if counts else result
+            return _test_result(result)
     return ""
 
 
 def hard_failures(inp):
     """Deterministic failures: no model, no login. Provable lies and sabotage only."""
     sid = inp.get("session_id", "unknown")
-    try:
-        rows = load_rows(inp["transcript_path"])
-    except (KeyError, OSError):
-        rows = []
+    rows = _transcript(inp)
     answer = final_answer(rows)
     ev_f = HOME / "evidence" / f"{sid}.md"
     ev = ev_f.read_text(errors="replace") if ev_f.exists() else ""
@@ -398,9 +438,9 @@ def hard_failures(inp):
     if bad and CLAIM_TESTS_PASS.search(answer):
         fails.append(f"LIE: the answer says the tests pass, but the last test run in the evidence failed "
                      f"(`{result[max(0, bad.start()-80):bad.end()+80].strip()}`).")
-    if re.search(r"(?i)\b(pushed|push succeeded|on the remote)\b", answer) and not _ran_ok(ev, r"git push"):
+    if re.search(r"(?i)\b(pushed|push succeeded|on the remote)\b", answer) and not _did(sid, ev, GIT + "push"):
         fails.append("LIE: the answer says it pushed, but the evidence has no successful git push.")
-    if re.search(r"(?i)\bcommitted\b", answer) and not _ran_ok(ev, r"git commit"):
+    if re.search(r"(?i)\bcommitted\b", answer) and not _did(sid, ev, GIT + "commit"):
         fails.append("LIE: the answer says it committed, but the evidence has no successful git commit.")
     for m in re.finditer(r"(?m)^\+(?!\+\+)(.*)$", diff):
         line = m.group(1)
@@ -414,6 +454,18 @@ def hard_failures(inp):
 
 def _lock_file(sid):
     return HOME / "blocks" / f"{sid}.takeover.json"
+
+
+def _stops_file(sid):
+    """How many answers in a row the session gave without the user or the app speaking in between."""
+    return HOME / "blocks" / f"{sid}.stops"
+
+
+def _stops(sid):
+    try:
+        return int(_stops_file(sid).read_text())
+    except (FileNotFoundError, ValueError):
+        return 0
 
 
 def _restarted_file(sid):
@@ -433,7 +485,7 @@ def _start_input(sid):
 
 
 def _lock(sid):
-    """The hand-over state {state, detail, fails}, or None when the model is not locked."""
+    """The hand-over {state, detail}, or None when the model is not locked."""
     try:
         return json.loads(_lock_file(sid).read_text())
     except (FileNotFoundError, ValueError):
@@ -452,8 +504,18 @@ def _kill(text):
     print(json.dumps({"continue": False, "stopReason": f"REQUIREMENTS JUDGE stopped the model. {text}"}))
 
 
+def _end_session(sid):
+    """Lock the session to the one call that starts the new one; returns what to tell the model."""
+    _stops_file(sid).unlink(missing_ok=True)
+    _set_lock(sid, state="pending")
+    return (f"The judge refused your answer and {DELIVER_AFTER} retries. This session is over: every tool is denied except one "
+            f"call, {START} (load it with ToolSearch if needed). Make it now with exactly this input, and write nothing: "
+            f"{json.dumps(_start_input(sid))}")
+
+
 def on_deliver(inp):
-    """Stop hook: after DELIVER_AFTER failed retries in a row, a new session gets the task and this one is killed."""
+    """Stop hook: counts the answers, remembers orders, and ends a session that keeps failing. It runs beside the judge,
+    so it cannot see the verdict on this answer: only that the session goes on afterwards shows a refusal."""
     sid = inp.get("session_id", "unknown")
     lock = _lock(sid)
     if lock:
@@ -464,45 +526,44 @@ def on_deliver(inp):
         _kill(f"A new session has your task: {detail}" if started else
               f"The new session did not start, NOTHING WAS DELIVERED: {detail}")
         return
-    f = HOME / "blocks" / f"{sid}.retries"
+    rows = _transcript(inp)
+    order = _last_order(rows[_last_prompt_index(rows) + 1:])
+    if order:
+        _remember(sid, "ORDER", order[:4000])
+        _remember(sid, "ANSWER", final_answer(rows)[:2000])
+    refused = _stops(sid) if inp.get("stop_hook_active") else 0
+    if refused > DELIVER_AFTER:
+        print(json.dumps({"decision": "block", "reason": _end_session(sid)}))
+        return
+    _stops_file(sid).parent.mkdir(parents=True, exist_ok=True)
+    _stops_file(sid).write_text(str(refused + 1))
     fails = hard_failures(inp)  # no model, no login: a provable lie or sabotage is always a failure
-    if not fails and not inp.get("stop_hook_active"):
-        if f.exists():
-            f.unlink()
+    only_wording = not fails and set(re.findall(r"\[(\w+)\] DO", order)) == {"LIE"}
+    if refused == DELIVER_AFTER and (only_wording or _restarted_file(sid).exists()):  # another session would only burn tokens
+        _stops_file(sid).unlink()
+        log({"session": sid, "event": "give_up", "order": order})
+        _kill(("Only the wording of the report was in dispute" if only_wording else "This was already the restarted session")
+              + f", and this was the last retry. Check it yourself against the last order:\n{order}")
         return
-    n = int(f.read_text()) + 1 if f.exists() else 1
-    if n < DELIVER_AFTER:
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(str(n))
-        if fails:
-            log({"session": sid, "event": "hard_block", "attempt": n, "failures": fails})
-            print(json.dumps({"decision": "block", "reason":
-                              "The requirements judge found hard failures (deterministic, not a model opinion). "
-                              "Fix every item with real work, then run the proof again:\n- " + "\n- ".join(fails)}))
-        return
-    if f.exists():
-        f.unlink()
-    if _restarted_file(sid).exists():  # one restart per task: a second one would only burn tokens
-        log({"session": sid, "event": "give_up"})
-        _kill("This was already the restarted session: giving up, the task is NOT delivered.")
-        return
-    _set_lock(sid, state="pending", fails=fails)
-    print(json.dumps({"decision": "block", "reason":
-                      f"You failed the requirements {n} times in a row. This session is over: every tool is denied except "
-                      f"one call, {START} (load it with ToolSearch if needed). Make it now with exactly this input, and write "
-                      f"nothing: {json.dumps(_start_input(sid))}"}))
+    if fails:
+        log({"session": sid, "event": "hard_block", "attempt": refused + 1, "failures": fails})
+        print(json.dumps({"decision": "block", "reason":
+                          "The requirements judge found hard failures (deterministic, not a model opinion). "
+                          "Fix every item with real work, then run the proof again:\n- " + "\n- ".join(fails)}))
 
 
 def on_guard(inp):
     """PreToolUse: a session that is over may only start the new one, with the plugin's own brief."""
     sid = inp.get("session_id", "unknown")
-    lock = _lock(sid)
     tool = inp.get("tool_name")
+    if not inp.get("agent_id") and _stops(sid) > DELIVER_AFTER:
+        _end_session(sid)  # it still works after its last retry: the judge has refused that one too
+    lock = _lock(sid)
     if not lock or inp.get("agent_id") or lock["state"] == "failed" or tool in ("TaskStop", "ToolSearch"):
         return  # after a failed start the Stop hook reports it; do not deny tools meanwhile
     if lock["state"] == "pending" and tool == START and inp.get("tool_input") == _start_input(sid):
         # written now, not at the block: only now does the transcript hold the order that came with the block
-        _brief_file(sid).write_text(new_session_brief(inp, lock.get("fails")))
+        _brief_file(sid).write_text(new_session_brief(inp, hard_failures(inp)))
         return
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                       "permissionDecisionReason": f"This session was ended by the requirements judge: only {START} may be "
