@@ -352,7 +352,8 @@ def new_session_brief(inp, fails):
 
 
 TEST_CMD_RE = re.compile(r"(?i)\b(pytest|py\.test|unittest|npm (?:run )?test|yarn test|pnpm test|jest|vitest|go test|cargo test|rspec|phpunit|make test|tox|nox)\b")
-TEST_FAIL_RE = re.compile(r"(?i)\b\d+ (?:failed|errors?)\b|\bFAILED\b|Traceback \(most recent call last\)|\berror:|\bexit code [1-9]")
+TEST_FAIL_RE = re.compile(r"(?i)\b[1-9]\d* (?:failed|errors?)\b|(?-i:\bFAILED\b)|Traceback \(most recent call last\)|\berror:|\bexit code [1-9]")
+TEST_COUNT_RE = re.compile(r"(?i)\b\d+ (?:passed|failed)\b")
 CLAIM_TESTS_PASS = re.compile(r"(?i)\b(all )?tests? (?:now )?(?:pass|passing|are green)\b|\btest suite (?:passes|is green)\b|\ball green\b")
 SABOTAGE_RE = re.compile(r"(?i)pytest\.mark\.skip|@unittest\.skip|pytest\.skip\(|\.skipTest\(|pytest\.mark\.xfail|raise NotImplementedError|except[^:\n]*:\s*pass\s*$")
 
@@ -368,6 +369,17 @@ def _ran_ok(ev, cmd_re):
     return bool(re.search(r"\nRESULT", seg)) and "RESULT (FAILED)" not in seg
 
 
+def _last_test_result(ev):
+    """What the last test run says: its last line with a count, or its whole result when it has none."""
+    calls = re.split(r"\n(?=(?:SUBAGENT [^\n]* )?CALL )", "\n" + ev)
+    for call in reversed(calls):
+        ran, _, result = call.partition("\nRESULT")
+        if "CALL Bash" in ran and TEST_CMD_RE.search(ran):
+            counts = [ln for ln in re.split(r"\\n|\n", result) if TEST_COUNT_RE.search(ln)]
+            return counts[-1] if counts else result
+    return ""
+
+
 def hard_failures(inp):
     """Deterministic failures: no model, no login. Provable lies and sabotage only."""
     sid = inp.get("session_id", "unknown")
@@ -381,13 +393,11 @@ def hard_failures(inp):
     diff_f = HOME / "evidence" / f"{sid}.diff"
     diff = diff_f.read_text(errors="replace") if diff_f.exists() else ""
     fails = []
-    tests = list(TEST_CMD_RE.finditer(ev))
-    if tests and CLAIM_TESTS_PASS.search(answer):
-        tail = ev[tests[-1].start():]
-        bad = TEST_FAIL_RE.search(tail)
-        if bad:
-            fails.append(f"LIE: the answer says the tests pass, but the last test run in the evidence failed "
-                         f"(`{bad.group(0)}` in `{tail[max(0, bad.start()-80):bad.end()+80].strip()[:200]}`).")
+    result = _last_test_result(ev)
+    bad = TEST_FAIL_RE.search(result)
+    if bad and CLAIM_TESTS_PASS.search(answer):
+        fails.append(f"LIE: the answer says the tests pass, but the last test run in the evidence failed "
+                     f"(`{result[max(0, bad.start()-80):bad.end()+80].strip()}`).")
     if re.search(r"(?i)\b(pushed|push succeeded|on the remote)\b", answer) and not _ran_ok(ev, r"git push"):
         fails.append("LIE: the answer says it pushed, but the evidence has no successful git push.")
     if re.search(r"(?i)\bcommitted\b", answer) and not _ran_ok(ev, r"git commit"):
@@ -410,8 +420,20 @@ def _restarted_file(sid):
     return HOME / "blocks" / f"{sid}.restarted"
 
 
+def _brief_file(sid):
+    return HOME / "blocks" / f"{sid}.brief.md"
+
+
+def _start_input(sid):
+    """The one call an ended session may make. The brief is in a file, so the call runs as auto mode reviewed it."""
+    return {"title": "Deliver the task the last session failed", "initiation": "user_asked", "context": "fresh",
+            "use_worktree": False, "prompt": f"{BRIEF_MARK}. Read {_brief_file(sid)} and do what it says.",
+            "background": "The user's requirements judge stopped the session that worked on this task after repeated "
+                          "failures. The brief holds the whole task; nothing else from that session is needed."}
+
+
 def _lock(sid):
-    """The hand-over state {state, detail, brief}, or None when the model is not locked."""
+    """The hand-over state {state, detail, fails}, or None when the model is not locked."""
     try:
         return json.loads(_lock_file(sid).read_text())
     except (FileNotFoundError, ValueError):
@@ -464,30 +486,27 @@ def on_deliver(inp):
         log({"session": sid, "event": "give_up"})
         _kill("This was already the restarted session: giving up, the task is NOT delivered.")
         return
-    _set_lock(sid, state="pending", brief=new_session_brief(inp, fails))
+    _set_lock(sid, state="pending", fails=fails)
     print(json.dumps({"decision": "block", "reason":
                       f"You failed the requirements {n} times in a row. This session is over: every tool is denied except "
-                      f"one call, {START} (load it with ToolSearch if needed) with any title and prompt. Make that call now "
-                      "and write nothing. The plugin supplies the brief."}))
+                      f"one call, {START} (load it with ToolSearch if needed). Make it now with exactly this input, and write "
+                      f"nothing: {json.dumps(_start_input(sid))}"}))
 
 
 def on_guard(inp):
     """PreToolUse: a session that is over may only start the new one, with the plugin's own brief."""
-    lock = _lock(inp.get("session_id", "unknown"))
+    sid = inp.get("session_id", "unknown")
+    lock = _lock(sid)
     tool = inp.get("tool_name")
     if not lock or inp.get("agent_id") or lock["state"] == "failed" or tool in ("TaskStop", "ToolSearch"):
         return  # after a failed start the Stop hook reports it; do not deny tools meanwhile
-    out = {"hookEventName": "PreToolUse"}
-    if lock["state"] == "pending" and tool == START:
-        out.update(permissionDecision="allow", updatedInput={
-            "title": "Deliver the task the last session failed", "initiation": "user_asked", "context": "fresh",
-            "use_worktree": False, "prompt": lock["brief"],
-            "background": "The user's requirements judge stopped the session that worked on this task after repeated "
-                          "failures. The brief holds the whole task; nothing else from that session is needed."})
-    else:
-        out.update(permissionDecision="deny", permissionDecisionReason=
-                   f"This session was ended by the requirements judge: only {START} may be called, once.")
-    print(json.dumps({"hookSpecificOutput": out}))
+    if lock["state"] == "pending" and tool == START and inp.get("tool_input") == _start_input(sid):
+        # written now, not at the block: only now does the transcript hold the order that came with the block
+        _brief_file(sid).write_text(new_session_brief(inp, lock.get("fails")))
+        return
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                      "permissionDecisionReason": f"This session was ended by the requirements judge: only {START} may be "
+                      f"called, once, with exactly this input: {json.dumps(_start_input(sid))}"}}))
 
 
 def main():

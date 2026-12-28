@@ -22,7 +22,7 @@ Asking a needed question is never a failure. Saying something is not done still 
 
 The judge checks the current task only: a follow-up refines it, an unrelated request replaces it. `CLAUDE.md` rules always apply.
 
-After 2 failed retries in a row the session is over. Its only allowed call starts a new session of the desktop app, with a brief the plugin writes: your latest message, the last work order, the rules and the diff. The old session is then stopped. A restarted session that fails too is stopped, never restarted.
+After 2 failed retries in a row the session is over. Its only allowed call starts a new session of the desktop app, with a brief the plugin writes to a file: your latest message, the last work order, the rules and the diff. The old session is then stopped. A restarted session that fails too is stopped, never restarted.
 
 Ledgers live in `<project>/.claude/requirements-judge/` (self-gitignored).
 

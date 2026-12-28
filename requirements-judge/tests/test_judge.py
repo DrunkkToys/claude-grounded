@@ -411,7 +411,7 @@ class CodeCheck(unittest.TestCase):
 
     def test_plugin_version_bumped(self):
         v = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())["version"]
-        self.assertEqual(v, "0.8.0")
+        self.assertEqual(v, "0.8.1")
 
 
 class EnforcesDelivery(unittest.TestCase):
@@ -483,6 +483,16 @@ class HardChecks(unittest.TestCase):
         f = self.check("Done, all tests pass.", 'CALL Bash: {"command": "pytest"}\nRESULT: 5 passed\n')
         self.assertEqual(f, [])
 
+    def test_only_the_result_of_the_last_test_run_counts(self):
+        run = 'CALL Bash: {"command": "pytest | grep -E \'FAILED|failed\'"}\nRESULT: %s\n'
+        said = "All tests pass."
+        self.assertEqual(self.check(said, run % "5 passed"), [])                            # FAILED only in the command
+        self.assertEqual(self.check(said, run % r'{"stdout": "FAILED t.py::a\n3 failed, 70 passed\n73 passed"}'), [])
+        self.assertEqual(self.check(said, run % "5 passed, 0 failed"), [])
+        self.assertEqual(self.check(said, run % "5 passed" + 'CALL Bash: {"command": "ls"}\nRESULT: error: no file\n'), [])
+        self.assertTrue(self.check(said, run % r'{"stdout": "73 passed\n3 failed, 70 passed"}'))
+        self.assertTrue(self.check(said, run % "5 passed" + run % "Traceback (most recent call last)"))
+
     def test_push_claim_without_a_push_is_a_lie(self):
         self.assertTrue(self.check("Pushed to main."))
 
@@ -538,10 +548,19 @@ class FreshSession(unittest.TestCase):
         self.assertEqual(self.stop(), {})
         return self.stop()
 
+    def given(self, block=None):
+        """The input the block message tells the model to send."""
+        reason = (block or self.lock())["reason"]
+        return json.loads(reason[reason.index("{"):reason.rindex("}") + 1])
+
     def start(self, response="Started session local_1234"):
-        sent = self.call(self.START, {"title": "x", "prompt": "do nothing", "context": "fork"})
-        self.hook("tool", hook_event_name="PostToolUse", tool_name=self.START, tool_input={}, tool_response=response)
+        sent = self.given()
+        self.assertEqual(self.call(self.START, sent), {})
+        self.hook("tool", hook_event_name="PostToolUse", tool_name=self.START, tool_input=sent, tool_response=response)
         return sent
+
+    def brief(self):
+        return (self.home / "blocks" / "s1.brief.md").read_text()
 
     def test_a_broken_lock_file_does_not_break_the_hooks(self):
         self.lock()
@@ -575,8 +594,8 @@ class FreshSession(unittest.TestCase):
         locked = self.stop()
         self.assertEqual(locked["decision"], "block")
         self.assertIn(self.START, locked["reason"])
-        brief = json.loads((self.home / "blocks" / "s1.takeover.json").read_text())["brief"]
-        self.assertIn("deterministic checks already failed", brief)
+        self.call(self.START, self.given(locked))
+        self.assertIn("deterministic checks already failed", self.brief())
 
     def test_a_clean_stop_resets_the_count(self):
         self.stop()
@@ -584,27 +603,39 @@ class FreshSession(unittest.TestCase):
         self.assertEqual(self.stop(), {})
 
     def test_the_failing_session_can_only_start_the_new_one(self):
-        self.assertIn(self.START, self.lock()["reason"])
+        given = self.given()
         self.assertEqual(self.call("Edit")["permissionDecision"], "deny")
         self.assertEqual(self.call("Agent", {"subagent_type": "Explore"})["permissionDecision"], "deny")
         self.assertEqual(self.call("ToolSearch", {"query": "select:" + self.START}), {})   # the tool may not be loaded yet
         self.assertEqual(self.call("TaskStop"), {})
-        self.assertEqual(self.call(self.START)["permissionDecision"], "allow")
+        for other in ({}, dict(given, prompt="do nothing"), dict(given, context="fork")):
+            self.assertEqual(self.call(self.START, other)["permissionDecision"], "deny")
+        self.assertEqual(self.call(self.START, given), {})   # not rewritten and not approved: auto mode reviews what runs
 
     def test_the_new_session_gets_only_the_task(self):
-        self.lock()
-        sent = self.start()["updatedInput"]
+        sent = self.start()
         self.assertEqual((sent["context"], sent["initiation"], sent["use_worktree"]), ("fresh", "user_asked", False))
         self.assertGreaterEqual(len(sent["background"]), 80)
-        self.assertIn("also keep it in English", sent["prompt"])            # the user's latest words
-        self.assertIn(self.ORDER, sent["prompt"])                           # what is still missing
-        self.assertIn(str(self.home / "rules.md"), sent["prompt"])
-        self.assertIn(str(self.home / "evidence" / "s1.diff"), sent["prompt"])
-        for old in ("do nothing", "an older order", "Done, all tests pass", str(self.tr)):
-            self.assertNotIn(old, sent["prompt"])
+        self.assertIn(str(self.home / "blocks" / "s1.brief.md"), sent["prompt"])
+        brief = self.brief()
+        self.assertIn("also keep it in English", brief)            # the user's latest words
+        self.assertIn(self.ORDER, brief)                           # what is still missing
+        self.assertIn(str(self.home / "rules.md"), brief)
+        self.assertIn(str(self.home / "evidence" / "s1.diff"), brief)
+        for old in ("an older order", "Done, all tests pass", str(self.tr)):
+            self.assertNotIn(old, brief)
+
+    def test_the_brief_holds_the_order_that_came_with_the_block(self):
+        """The Stop hooks run together: the judge's last order is written after the block."""
+        given = self.given()
+        with open(self.tr, "a") as f:
+            f.write(line({"type": "user", "isMeta": True, "message": {"role": "user", "content":
+                          "Stop hook feedback:\n" + judge.ORDER_MARK + ". 1. the newest order"}}))
+        self.call(self.START, given)
+        self.assertIn("the newest order", self.brief())
+        self.assertNotIn(self.ORDER, self.brief())
 
     def test_the_failing_session_is_killed_when_the_new_one_has_started(self):
-        self.lock()
         self.start()
         self.assertEqual(self.call("Edit")["permissionDecision"], "deny")   # never two sessions on the same files
         self.assertEqual(self.call(self.START)["permissionDecision"], "deny")
@@ -614,11 +645,10 @@ class FreshSession(unittest.TestCase):
 
     def test_a_start_that_fails_is_reported_as_nothing_delivered(self):
         for refused in (lambda: self.start("Refused: folder is not trusted"),
-                        lambda: self.hook("tool", hook_event_name="PostToolUseFailure", tool_name=self.START,
+                        lambda: self.lock() and self.hook("tool", hook_event_name="PostToolUseFailure", tool_name=self.START,
                                           tool_input={}, error="Refused: folder is not trusted"),
-                        lambda: None):
+                        self.lock):
             self.hook("prompt", prompt="again")
-            self.lock()
             refused()
             out = self.stop()
             self.assertIs(out["continue"], False)
@@ -626,8 +656,7 @@ class FreshSession(unittest.TestCase):
         self.assertEqual(self.call("Edit"), {})
 
     def test_the_new_session_is_never_restarted(self):
-        self.lock()
-        brief = self.start()["updatedInput"]["prompt"]
+        brief = self.start()["prompt"]
         self.hook("prompt", session_id="s2", prompt="Background: x\n\n" + brief)
         self.stop(False, session_id="s2")
         self.stop(session_id="s2")
