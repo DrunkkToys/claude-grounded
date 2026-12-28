@@ -7,15 +7,17 @@ verbatim requirements and the evidence; on any failure the stop is refused
 and the failures are sent back, so the turn continues until they are fixed.
 """
 import json, os, re, subprocess, sys, time
+from datetime import datetime, timezone
 from pathlib import Path
 
 HOME = Path(os.environ.get("JUDGE_HOME", Path.home() / ".claude" / "requirements-judge"))
 MODEL = os.environ.get("JUDGE_MODEL", "sonnet")
 MAX_BLOCKS = int(os.environ.get("JUDGE_MAX_BLOCKS", "10"))
-DELIVER_AFTER = int(os.environ.get("JUDGE_DELIVER_AFTER", "2"))  # refused retries in a row before the new session
+DELIVER_AFTER = int(os.environ.get("JUDGE_DELIVER_AFTER", "1"))  # retries after a refused answer before the session is over
 START = "mcp__ccd_session__start_session"  # the app's own tool: the new session has the user's sign-in, a CLI process has not
 BRIEF_MARK = "TASK HANDED OVER BY THE REQUIREMENTS JUDGE"  # tells a restarted session from one the user opened
 ORDER_MARK = "WORK ORDER FROM THE REQUIREMENTS JUDGE"
+HARD_MARK = "The requirements judge found hard failures"
 SYSTEM_PREFIXES = ("<system-reminder", "<command-", "<local-command", "<task-notification",
                    "<agent-message", "<side-sessions-event", "<ci-monitor-event", "<bash-input", "<bash-stdout", "<bash-stderr", "Caveat:", "[Request interrupted")
 
@@ -253,7 +255,6 @@ def _remember(sid, kind, text):
 
 def on_prompt(inp):
     sid = inp.get("session_id", "unknown")
-    _stops_file(sid).unlink(missing_ok=True)  # the user, or the app, continues the session: not a refusal
     text = re.sub(r"^\s*(<system-reminder>.*?</system-reminder>\s*)+", "", inp.get("prompt", ""), flags=re.S)
     if not text.strip() or text.lstrip().startswith(SYSTEM_PREFIXES):
         return  # agent hand-backs, notifications, shell echoes: not the user's requirements
@@ -508,16 +509,30 @@ def _lock_file(sid):
     return HOME / "blocks" / f"{sid}.takeover.json"
 
 
-def _stops_file(sid):
-    """How many answers in a row the session gave without the user or the app speaking in between."""
-    return HOME / "blocks" / f"{sid}.stops"
-
-
-def _stops(sid):
+def _refusals(inp):
+    """How many answers were refused since the user last spoke, read from the transcript. What the app sends in between
+    (reports of subagents, notifications) changes nothing."""
+    head = HOME / "evidence" / f"{inp.get('session_id', 'unknown')}.head"  # written at each message of the user
+    since = datetime.fromtimestamp(head.stat().st_mtime if head.exists() else 0, timezone.utc).isoformat(timespec="milliseconds")[:23]
     try:
-        return int(_stops_file(sid).read_text())
-    except (FileNotFoundError, ValueError):
+        lines = Path(inp["transcript_path"]).read_bytes().splitlines()
+    except (KeyError, OSError):
         return 0
+    count, counted = 0, False
+    for ln in reversed(lines):
+        try:
+            row = json.loads(ln)
+        except ValueError:
+            continue
+        when, text = row.get("timestamp"), _content(row)
+        if when and when[:23] < since:
+            continue  # not the end: a compaction writes older rows again below newer ones
+        if row.get("type") == "assistant":
+            counted = False
+        elif row.get("isMeta") and isinstance(text, str) and (ORDER_MARK in text or HARD_MARK in text):
+            count += not counted  # two hooks can refuse the same answer
+            counted = True
+    return count
 
 
 def _restarted_file(sid):
@@ -538,7 +553,8 @@ def _start_input(sid):
 
 
 def _lock(sid):
-    """The hand-over {state, detail}, or None when the model is not locked."""
+    """How the session ends {state, detail}, or None while it has not: pending = it must start the new one, done or
+    failed = how that went, over = the user was told; it stays over until the user speaks."""
     try:
         return json.loads(_lock_file(sid).read_text())
     except (FileNotFoundError, ValueError):
@@ -559,20 +575,22 @@ def _kill(text):
 
 def _end_session(sid):
     """Lock the session to the one call that starts the new one; returns what to tell the model."""
-    _stops_file(sid).unlink(missing_ok=True)
     _set_lock(sid, state="pending")
-    return (f"The judge refused your answer and {DELIVER_AFTER} retries. This session is over: every tool is denied except one "
+    return (f"The judge refused your answer and the retry. This session is over: every tool is denied except one "
             f"call, {START} (load it with ToolSearch if needed). Make it now with exactly this input, and write nothing: "
             f"{json.dumps(_start_input(sid))}")
 
 
 def on_deliver(inp):
-    """Stop hook: counts the answers, remembers orders, and ends a session that keeps failing. It runs beside the judge,
-    so it cannot see the verdict on this answer: only that the session goes on afterwards shows a refusal."""
+    """Stop hook: remembers orders, and ends a session that keeps failing. It runs beside the judge, so it cannot see
+    the verdict on this answer, only the earlier ones."""
     sid = inp.get("session_id", "unknown")
     lock = _lock(sid)
+    if lock and lock["state"] == "over":
+        _kill("This session was already ended. Write a message to go on.")
+        return
     if lock:
-        _lock_file(sid).unlink(missing_ok=True)
+        _set_lock(sid, state="over")
         started = lock["state"] == "done"
         detail = lock.get("detail") or "the model refused to start the new session"
         log({"session": sid, "event": "restart" if started else "restart_failed", "report": detail})
@@ -584,16 +602,14 @@ def on_deliver(inp):
     if order:
         _remember(sid, "ORDER", order[:4000])
         _remember(sid, "ANSWER", final_answer(rows)[:2000])
-    refused = _stops(sid) if inp.get("stop_hook_active") else 0
+    refused = _refusals(inp)
     if refused > DELIVER_AFTER:
         print(json.dumps({"decision": "block", "reason": _end_session(sid)}))
         return
-    _stops_file(sid).parent.mkdir(parents=True, exist_ok=True)
-    _stops_file(sid).write_text(str(refused + 1))
     fails = hard_failures(inp)  # no model, no login: a provable lie or sabotage is always a failure
     only_wording = not fails and set(re.findall(r"\[(\w+)\] DO", order)) == {"LIE"}
     if refused == DELIVER_AFTER and (only_wording or _restarted_file(sid).exists()):  # another session would only burn tokens
-        _stops_file(sid).unlink()
+        _set_lock(sid, state="over")
         log({"session": sid, "event": "give_up", "order": order})
         _kill(("Only the wording of the report was in dispute" if only_wording else "This was already the restarted session")
               + f", and this was the last retry. Check it yourself against the last order:\n{order}")
@@ -601,7 +617,7 @@ def on_deliver(inp):
     if fails:
         log({"session": sid, "event": "hard_block", "attempt": refused + 1, "failures": fails})
         print(json.dumps({"decision": "block", "reason":
-                          "The requirements judge found hard failures (deterministic, not a model opinion). "
+                          f"{HARD_MARK} (deterministic, not a model opinion). "
                           "Fix every item with real work, then run the proof again:\n- " + "\n- ".join(fails)}))
 
 
@@ -613,10 +629,12 @@ def on_guard(inp):
         _note_files_before(inp)
     except Exception as e:  # without the note a change counts as this session's: the guard itself must go on
         print(f"requirements-judge: files not noted: {e}", file=sys.stderr)
-    if not inp.get("agent_id") and _stops(sid) > DELIVER_AFTER:
-        _end_session(sid)  # it still works after its last retry: the judge has refused that one too
+    if inp.get("agent_id"):
+        return
+    if not _lock(sid) and _refusals(inp) > DELIVER_AFTER:
+        _end_session(sid)
     lock = _lock(sid)
-    if not lock or inp.get("agent_id") or lock["state"] == "failed" or tool in ("TaskStop", "ToolSearch"):
+    if not lock or lock["state"] in ("failed", "over") or tool in ("TaskStop", "ToolSearch"):
         return  # after a failed start the Stop hook reports it; do not deny tools meanwhile
     if lock["state"] == "pending" and tool == START and inp.get("tool_input") == _start_input(sid):
         # written now, not at the block: only now does the transcript hold the order that came with the block

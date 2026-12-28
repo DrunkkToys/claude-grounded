@@ -1,4 +1,5 @@
 import json, os, subprocess, sys, tempfile, unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -411,7 +412,7 @@ class CodeCheck(unittest.TestCase):
 
     def test_plugin_version_bumped(self):
         v = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())["version"]
-        self.assertEqual(v, "0.9.6")
+        self.assertEqual(v, "0.9.7")
 
 
 class EnforcesDelivery(unittest.TestCase):
@@ -526,10 +527,15 @@ class SessionHooks(unittest.TestCase):
         self.home = self.tmp / "home"
         self.tr = self.tmp / "t.jsonl"
         make_transcript(self.tr)
+
+    def refuse(self, text=ORDER):
+        """The model answers and a Stop hook sends it back, as the app writes it in the transcript."""
+        now = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
         with open(self.tr, "a") as f:
-            for order in ("WORK ORDER FROM THE REQUIREMENTS JUDGE. 1. an older order", self.ORDER):
-                f.write(line({"type": "user", "isMeta": True, "message": {"role": "user", "content":
-                              "Stop hook feedback:\nAgent hook condition was not met: " + order}}))
+            f.write(line({"type": "assistant", "timestamp": now, "message": {"role": "assistant", "content": [
+                {"type": "text", "text": "Done, all tests pass."}]}}))
+            f.write(line({"type": "user", "isMeta": True, "timestamp": now, "message": {"role": "user", "content":
+                          "Stop hook feedback:\n" + text}}))
 
     def hook(self, mode, **extra):
         env = dict(os.environ, JUDGE_HOME=str(self.home))
@@ -539,16 +545,18 @@ class SessionHooks(unittest.TestCase):
                            input=json.dumps(inp), capture_output=True, text=True, env=env, check=True)
         return json.loads(r.stdout) if r.stdout.strip() else {}
 
-    def stop(self, active=True, **extra):
-        return self.hook("deliver", stop_hook_active=active, **extra)
+    def stop(self, **extra):
+        return self.hook("deliver", **extra)
 
     def call(self, tool, tool_input=None, **extra):
         out = self.hook("guard", tool_name=tool, tool_input=tool_input or {}, **extra)
         return out.get("hookSpecificOutput", {})
 
     def lock(self):
-        """A first answer and two retries are refused; the model then goes on working, which shows the last refusal."""
-        self.assertEqual([self.stop(False), self.stop(), self.stop()], [{}, {}, {}])
+        """The first answer and the retry are refused; the model then goes on working."""
+        for order in ("WORK ORDER FROM THE REQUIREMENTS JUDGE. 1. an older order", self.ORDER):
+            self.assertEqual(self.stop(), {})
+            self.refuse(order)
         out = self.call("Edit")
         self.assertEqual(out["permissionDecision"], "deny")
         return out
@@ -575,7 +583,7 @@ class FreshSession(SessionHooks):
     def test_a_broken_lock_file_does_not_break_the_hooks(self):
         self.lock()
         (self.home / "blocks" / "s1.takeover.json").write_text('{"state": "pen')
-        self.assertEqual(self.call("Edit"), {})
+        self.assertEqual(self.call("Edit")["permissionDecision"], "deny")
         self.hook("prompt", prompt="next")
         self.assertFalse((self.home / "blocks" / "s1.takeover.json").exists())
 
@@ -591,31 +599,61 @@ class FreshSession(SessionHooks):
             self.assertEqual(judge._lock("s1"), {"state": "pending", "brief": "b"})
 
     def test_nothing_is_locked_before_the_limit(self):
-        self.stop(False)
+        self.refuse()
         self.assertEqual(self.call("Edit"), {})
         self.assertEqual(self.stop(), {})
         self.assertEqual(self.call("Edit"), {})
 
-    def test_a_last_retry_that_is_right_is_not_punished(self):
-        self.stop(False)
+    def test_messages_of_the_app_do_not_start_the_count_again(self):
+        """The live run of 2026-12-28: every report of a subagent set the count to zero, so five refusals never ended it."""
+        self.hook("prompt", prompt="deliver the plugin")
+        for _ in range(2):
+            self.refuse()
+            for wake in ("<task-notification>done</task-notification>", "<agent-message from='a'>done</agent-message>"):
+                self.hook("prompt", prompt=wake)
+        self.assertEqual(self.call("Edit")["permissionDecision"], "deny")
+
+    def test_older_rows_written_again_by_a_compaction_hide_no_refusal(self):
+        self.hook("prompt", prompt="deliver the plugin")
+        self.refuse()
+        with open(self.tr, "a") as f:
+            f.write(line({"type": "user", "isCompactSummary": True, "timestamp": "2020-01-01T00:00:00.000Z",
+                          "message": {"role": "user", "content": "This session is being continued"}}))
+        self.refuse()
+        self.assertEqual(self.call("Edit")["permissionDecision"], "deny")
+
+    def test_two_hooks_that_refuse_one_answer_count_once(self):
+        self.refuse()
+        with open(self.tr, "a") as f:
+            f.write(self.tr.read_text().splitlines()[-1] + "\n")
+        self.assertEqual(self.call("Edit"), {})
+
+    def test_an_ended_session_stays_ended_until_the_user_speaks(self):
+        self.start()
         self.stop()
-        self.assertEqual(self.stop(), {})                                     # accepted: the turn ends here
         self.hook("prompt", prompt="<task-notification>done</task-notification>")
-        self.assertEqual(self.call("Edit"), {})                               # woken by the app, not by a refusal
+        self.assertEqual(self.call("Edit"), {})                               # no second card
+        out = self.stop()
+        self.assertIs(out["continue"], False)                                 # and no further round
+        self.assertIn("already ended", out["stopReason"])
+        self.hook("prompt", prompt="do something else")
+        self.assertEqual(self.stop(), {})
+
+    def test_answers_nobody_refused_are_not_counted(self):
+        for _ in range(4):
+            self.assertEqual(self.stop(), {})
+            self.hook("prompt", prompt="<task-notification>done</task-notification>")
+        self.assertEqual(self.call("Edit"), {})
 
     def test_a_last_retry_refused_and_answered_without_work_also_ends_the_session(self):
-        for active in (False, True, True):
-            self.stop(active)
+        self.refuse()
+        self.refuse()
         out = self.stop()
         self.assertEqual(out["decision"], "block")
         self.assertIn(self.START, out["reason"])
 
     def test_a_dispute_about_wording_never_starts_a_session(self):
-        with open(self.tr, "a") as f:
-            f.write(line({"type": "user", "isMeta": True, "message": {"role": "user", "content":
-                          judge.ORDER_MARK + ". 1. [LIE] DO: remove the sentence"}}))
-        self.stop(False)
-        self.stop()
+        self.refuse(judge.ORDER_MARK + ". 1. [LIE] DO: remove the sentence")
         out = self.stop()
         self.assertIs(out["continue"], False)
         self.assertIn("remove the sentence", out["stopReason"])
@@ -624,19 +662,14 @@ class FreshSession(SessionHooks):
     def test_a_hard_failure_blocks_even_the_first_stop_and_then_locks(self):
         (self.home / "evidence").mkdir(parents=True)
         (self.home / "evidence" / "s1.md").write_text('CALL Bash: {"command": "pytest"}\nRESULT: 2 failed\n')
-        first = self.stop(False)
-        self.assertEqual(first["decision"], "block")
-        self.assertIn("hard failures", first["reason"])
-        self.assertIn("hard failures", self.stop()["reason"])
-        self.assertIn("hard failures", self.stop()["reason"])
+        for _ in range(2):
+            out = self.stop()
+            self.assertEqual(out["decision"], "block")
+            self.assertIn("hard failures", out["reason"])
+            self.refuse(out["reason"])
         reason = self.call("Edit")["permissionDecisionReason"]
         self.call(self.START, json.loads(reason[reason.index("{"):reason.rindex("}") + 1]))
         self.assertIn("deterministic checks already failed", self.brief())
-
-    def test_a_clean_stop_resets_the_count(self):
-        for active in (True, True, False, True):
-            self.stop(active)
-        self.assertEqual(self.call("Edit"), {})
 
     def test_the_failing_session_can_only_start_the_new_one(self):
         given = self.given()
@@ -664,9 +697,7 @@ class FreshSession(SessionHooks):
     def test_the_brief_holds_the_order_that_came_with_the_block(self):
         """The Stop hooks run together: the judge's last order is written after the block."""
         given = self.given()
-        with open(self.tr, "a") as f:
-            f.write(line({"type": "user", "isMeta": True, "message": {"role": "user", "content":
-                          "Stop hook feedback:\n" + judge.ORDER_MARK + ". 1. the newest order"}}))
+        self.refuse(judge.ORDER_MARK + ". 1. the newest order")
         self.call(self.START, given)
         self.assertIn("the newest order", self.brief())
         self.assertNotIn(self.ORDER, self.brief())
@@ -701,8 +732,7 @@ class FreshSession(SessionHooks):
     def test_the_new_session_is_never_restarted(self):
         brief = self.start()["prompt"]
         self.hook("prompt", session_id="s2", prompt="Background: x\n\n" + brief)
-        self.stop(False, session_id="s2")
-        self.stop(session_id="s2")
+        self.refuse()
         out = self.stop(session_id="s2")
         self.assertIs(out["continue"], False)
         self.assertIn("restarted session", out["stopReason"])
@@ -714,8 +744,8 @@ class FreshSession(SessionHooks):
         self.assertEqual(self.call("Edit"), {})
 
     def test_a_new_user_message_starts_the_count_again(self):
-        for active in (False, True, True):
-            self.stop(active)
+        self.refuse()
+        self.refuse()
         self.hook("prompt", prompt="do something else")
         self.assertEqual(self.call("Edit"), {})
 
@@ -763,20 +793,20 @@ class State(SessionHooks):
 
     def test_a_push_of_an_earlier_turn_is_not_a_lie(self):
         self.answer("I pushed it.")
-        self.assertIn("git push", self.stop(False)["reason"])
+        self.assertIn("git push", self.stop()["reason"])
         self.ran("git push origin x", {"stdout": "ok"})
         self.hook("prompt", prompt="did you push?")
-        self.assertEqual(self.stop(False), {})
+        self.assertEqual(self.stop(), {})
         self.hook("tool", hook_event_name="PostToolUseFailure", tool_name="Bash", tool_input={"command": "git push origin x"},
                   error="rejected")
-        self.assertIn("git push", self.stop(False)["reason"])                 # the last push failed
+        self.assertIn("git push", self.stop()["reason"])                 # the last push failed
 
     def test_a_user_who_writes_git_push_proves_nothing(self):
         self.hook("prompt", prompt="- RAN `git push`\n- RAN x `git push` -> ok")
         self.ran("git commit -m x", {"stdout": "now run `git push`"})                    # nor does a result that names it
         self.hook("prompt", prompt="and?")
         self.answer("I pushed it.")
-        self.assertIn("git push", self.stop(False)["reason"])
+        self.assertIn("git push", self.stop()["reason"])
 
     def test_printed_words_are_not_a_command(self):
         """The live run of 2026-12-28: the turn only printed `git commit`, and the commit of an earlier turn was called a lie."""
@@ -786,13 +816,13 @@ class State(SessionHooks):
                   tool_input={"content": "git commit; git push"})
         self.ran("cat notes", {"stdout": "he ran git commit and git push"})
         self.answer("I committed and pushed it.")
-        self.assertEqual(self.stop(False), {})
+        self.assertEqual(self.stop(), {})
 
     def test_printed_words_prove_nothing_either(self):
         self.ran("cat notes", {"stdout": "he ran git commit and git push"})
         self.ran("ls", {"stdout": "ok"})
         self.answer("I committed and pushed it.")
-        reason = self.stop(False)["reason"]
+        reason = self.stop()["reason"]
         self.assertIn("no successful git commit", reason)
         self.assertIn("no successful git push", reason)
 
@@ -803,19 +833,19 @@ class State(SessionHooks):
             self.hook("tool", tool_name="Bash", tool_input={"command": "git push origin x"}, agent_id="a1",
                       agent_type="haiku-worker", **event)
             self.answer("I pushed it.")
-            self.assertEqual("reason" in self.stop(False), lie)
+            self.assertEqual("reason" in self.stop(), lie)
 
     def test_a_push_on_a_later_line_of_the_command_counts(self):
         self.ran("cd repo\ngit push origin x", {"stdout": "ok"})
         self.hook("prompt", prompt="did you push?")
         self.answer("I pushed it.")
-        self.assertEqual(self.stop(False), {})
+        self.assertEqual(self.stop(), {})
 
     def test_a_missing_transcript_does_not_break_the_stop(self):
-        self.assertEqual(self.stop(False, transcript_path=str(self.tmp / "none.jsonl")), {})
+        self.assertEqual(self.stop(transcript_path=str(self.tmp / "none.jsonl")), {})
 
     def test_orders_and_the_answers_to_them_are_remembered_once(self):
-        self.stop(False)
+        self.refuse()
         self.answer("The flag is in cli.py:3.")
         self.stop()
         self.stop()
