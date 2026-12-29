@@ -57,7 +57,7 @@ class Judge(unittest.TestCase):
         return json.loads(out) if out.strip() else {}
 
     def says(self, text, agent="hook-agent-1"):
-        self.runs(f"cat <<'JUDGE_REPORT'\n{text}\nJUDGE_REPORT", agent)
+        self.runs(f"echo 'JUDGE_REPORT {text}'", agent)
 
     def runs(self, command, agent="hook-agent-1"):
         self.assertEqual(self.end(self.start("PreToolUse", tool_name="Bash", tool_input={"command": command}, agent_id=agent)), {})
@@ -120,7 +120,7 @@ class TalksOnlyToTheUser(Judge):
         self.assertIn('Never return ok false', JUDGE)
         digest = self.stop("[]")[1]
         self.assertTrue(digest.startswith("# WHAT YOU HAVE TO DO"))
-        for rule in ("cat <<'JUDGE_REPORT'", "one prompt for each finding"):
+        for rule in ("echo 'JUDGE_REPORT [", "one prompt for each finding"):
             self.assertIn(rule, digest.split("# THE USER'S MESSAGES")[0])
 
 

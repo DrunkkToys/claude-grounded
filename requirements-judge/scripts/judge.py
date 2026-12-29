@@ -165,7 +165,7 @@ def on_report(inp):
     command = inp["tool_input"].get("command", "")
     with open(did, "a") as f:
         f.write(command + "\n")
-    report = re.search(r"<<'JUDGE_REPORT'\n(.*?)\nJUDGE_REPORT", command, re.S)
+    report = re.search(r"echo 'JUDGE_REPORT (.*)'", command, re.S)
     if report:
         put(f"{inp['session_id']}.report", report.group(1))
 
