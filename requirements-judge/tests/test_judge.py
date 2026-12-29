@@ -83,6 +83,10 @@ class TalksOnlyToTheUser(Judge):
         self.assertEqual(text.count("Prompt to fix it"), 2)
         self.assertEqual((self.folder / "report.md").read_text().strip(), text.strip())
 
+    def test_the_word_kind_may_be_missing(self):
+        """A test judge wrote "JUDGE_REPORT DEVIATION WHAT ..."."""
+        self.assertEqual(self.stop(REPORT.replace("KIND ", ""))[0], self.stop(REPORT)[0])
+
     def test_nothing_goes_back_to_the_working_session(self):
         for report in (REPORT, "NONE", "no form", None):
             out = self.stop(report)[0]
@@ -123,7 +127,7 @@ class TalksOnlyToTheUser(Judge):
         digest = self.stop("NONE")[1]
         self.assertTrue(digest.startswith("# WHAT YOU HAVE TO DO"))
         for rule in ("echo 'JUDGE_REPORT KIND ", "echo 'JUDGE_REPORT NONE'", "one prompt for each finding"):
-            self.assertIn(rule, digest.split("# THE USER'S MESSAGES")[0])
+            self.assertIn(rule, digest.split("# WHAT RAN IN EARLIER TURNS")[1])  # last: a judge forgot a form it had read first
 
     def test_the_report_command_has_only_plain_words(self):
         """Live, 2026-12-29: a judge's command that needs a review is refused, and the user gets no report."""
@@ -133,6 +137,26 @@ class TalksOnlyToTheUser(Judge):
 
 
 class WhatTheJudgeReads(Judge):
+    def test_an_earlier_message_stands_with_its_answer(self):
+        """Live, 2026-12-29: two findings blamed the last answer for older messages that had long been answered."""
+        self.write([user("is CI green?"), {"type": "assistant", "message": {"content": [{"type": "text", "text": "CI is green on a51d762."}]}},
+                    user("give me the file")])
+        digest = self.stop("NONE")[1]
+        self.assertLess(digest.index("is CI green?"), digest.index("CI is green on a51d762."))
+        self.assertLess(digest.index("CI is green on a51d762."), digest.index("give me the file"))
+
+    def test_what_the_turn_changed_is_listed_beside_the_users_words(self):
+        """Live, 2026-12-29: code was changed, pushed and started after a mere complaint, and the judge found nothing."""
+        self.write([user("fix it"), call("Bash", command="git push origin old"), result("ok"), user("your explanation is wrong"),
+                    call("Bash", command="grep -n rows cli.py"), result("3"), call("Edit", file_path="cli.py"), result("edited"),
+                    call("Bash", command="git commit -m x && git push origin new"), result("ok")])
+        self.write([call("Write", file_path="new.py"), result("written")], "s1/subagents/agent-a1.jsonl")
+        changed = self.stop("NONE")[1].split("# WHAT THIS TURN CHANGED")[1].split("# THE ANSWER TO JUDGE")[0]
+        for part in ("cli.py", "git push origin new", "new.py"):
+            self.assertIn(part, changed)
+        for part in ("grep", "origin old"):
+            self.assertNotIn(part, changed)
+
     def test_the_task_what_ran_and_the_answer(self):
         copy = {"type": "api-request-blob", "message": {"role": "user", "content": [         # the app's own copy of a request
             *call("Bash", command="copied")["message"]["content"], *result("a copy")["message"]["content"]]}}
@@ -161,7 +185,7 @@ class WhatTheJudgeReads(Judge):
         self.write([user("u" * 9000) for _ in range(99)] + ran + [user("the task")] + ran)
         digest = self.stop("NONE")[1]
         self.assertLess(len(digest), 90000)
-        for part in ("- the task", "All tests pass.", "cat 199"):
+        for part in ("the task", "All tests pass.", "cat 199"):
             self.assertIn(part, digest)
 
 

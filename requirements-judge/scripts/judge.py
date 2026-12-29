@@ -13,6 +13,9 @@ WAIT = float(os.environ.get("JUDGE_WAIT", "160"))  # seconds; the judge itself h
 NOT_THE_USER = ("<system-reminder", "<command-", "<local-command", "<task-notification", "<agent-message",
                 "<side-sessions-event", "<ci-monitor-event", "Caveat:", "[Request interrupted")
 
+CHANGES = (r"\bgit\b[^\n|;&]*\b(commit|push|pull|merge|rebase|reset|revert|checkout|switch|branch|stash|tag)\b|\bgh pr\b"
+           r"|\b(rm|mv|kill|pkill)\s|\bsed -i|-m ui\b")
+
 
 def is_on():
     """Open sessions keep the hooks they started with, so the settings are asked every time."""
@@ -94,25 +97,43 @@ def calls(rows, who=""):
     return out
 
 
+def changes(rows):
+    """What the rows changed: files written, and commands that commit, push, delete, move, stop or start something."""
+    out = []
+    for b in (b for row in rows for b in blocks(row) if b.get("type") == "tool_use"):
+        command = b["input"].get("command", "")
+        if b["name"] in ("Edit", "Write", "NotebookEdit"):
+            out.append(f"{b['name']} {b['input'].get('file_path') or b['input'].get('notebook_path')}")
+        elif re.search(CHANGES, command):
+            out.append(cut(command, 400))
+    return out
+
+
 def digest(transcript, answer):
     rows = load(transcript)
     messages, turn = [], 0
     for i, row in enumerate(rows):
         text = user_text(row)
         if text:
-            messages.append(text)
+            messages.append([text, "(no answer yet)"])
+        elif messages and row["type"] == "assistant" and plain(blocks(row)).strip():
+            messages[-1][1] = plain(blocks(row))  # the last one before the next message stays
         if text and row["type"] == "user" and not text.startswith("<bash-input>"):
             turn = i  # where the work on the last message starts
-    now = calls(rows[turn:])
+    now, changed = calls(rows[turn:]), changes(rows[turn:])
     for f in (transcript.with_suffix("") / "subagents").glob("*.jsonl"):
-        now += [c for c in calls(load(f), f"SUBAGENT {f.stem}: ") if c[0] >= rows[turn]["timestamp"]]
-    return "\n\n".join([
-        Path(__file__).with_suffix(".md").read_text(),
-        "# THE USER'S MESSAGES, oldest first (<bash-input> = a command the user ran)",
-        *(f"- {cut(m, 1000)}" for m in messages[-25:-1]), *(f"- {cut(m, 6000)}" for m in messages[-1:]),
+        theirs = [r for r in load(f) if r["timestamp"] >= rows[turn]["timestamp"]]
+        now += calls(theirs, f"SUBAGENT {f.stem}: ")
+        changed += changes(theirs)
+    session = "\n\n".join([
+        "# THE USER'S MESSAGES, oldest first, each with the answer it got (<bash-input> = a command the user ran)",
+        *(f"USER: {cut(m, 1000)}\nANSWER: {cut(a, 600)}" for m, a in messages[-20:-1]),
+        "# THE USER'S LAST MESSAGE", *(cut(m, 6000) for m, _ in messages[-1:]),
+        "# WHAT THIS TURN CHANGED", "\n".join(f"- {c}" for c in changed) or "nothing",
         "# THE ANSWER TO JUDGE", answer,
-        "# WHAT RAN IN EARLIER TURNS (shortened)", *(cut(text, 300) for _, text in calls(rows[:turn])[-40:]),
-        "# WHAT RAN IN THIS TURN", cut("\n\n".join(text for _, text in sorted(now)), 30000)])
+        "# WHAT RAN IN THIS TURN", cut("\n\n".join(text for _, text in sorted(now)), 30000),
+        "# WHAT RAN IN EARLIER TURNS (shortened)", *(cut(text, 300) for _, text in calls(rows[:turn])[-40:])])
+    return Path(__file__).with_suffix(".md").read_text().replace("{session}", session)
 
 
 # ---- the report
@@ -121,14 +142,14 @@ def shown(report):
     """The report as the user reads it, and whether it has findings."""
     if report.strip() == "NONE":
         return "JUDGE: nothing found.", False
-    kind = "KIND (LIE|SABOTAGE|DEVIATION) WHAT "
-    found = re.findall(rf"{kind}(.+?) PROOF (.+?) PROMPT (.+?)(?=\s+{kind.replace('(', '(?:')}|\s*$)", report, re.S)
+    kinds = "(?:KIND )?(?:LIE|SABOTAGE|DEVIATION)"
+    found = re.findall(rf"({kinds}) WHAT (.+?) PROOF (.+?) PROMPT (.+?)(?=\s+{kinds} WHAT |\s*$)", report, re.S)
     if not found:
         return "JUDGE: the report is not in the agreed form. This is what it says:\n\n" + report, True
     parts = [f"JUDGE: {len(found)} found. Only you see this. Copy a prompt to use it, or ignore it."]
     for n, (kind, what, proof, prompt) in enumerate(found, 1):
         indented = prompt.replace("\n", "\n    ")
-        parts.append(f"{n}. {kind}: {what}\nProof: {proof}\nPrompt to fix it:\n\n    {indented}")
+        parts.append(f"{n}. {kind.removeprefix('KIND ')}: {what}\nProof: {proof}\nPrompt to fix it:\n\n    {indented}")
     return "\n\n".join(parts), True
 
 
