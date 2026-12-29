@@ -107,6 +107,7 @@ def digest(transcript, answer):
     for f in (transcript.with_suffix("") / "subagents").glob("*.jsonl"):
         now += [c for c in calls(load(f), f"SUBAGENT {f.stem}: ") if c[0] >= rows[turn]["timestamp"]]
     return "\n\n".join([
+        Path(__file__).with_suffix(".md").read_text(),
         "# THE USER'S MESSAGES, oldest first (<bash-input> = a command the user ran)",
         *(f"- {cut(m, 1000)}" for m in messages[-25:-1]), *(f"- {cut(m, 6000)}" for m in messages[-1:]),
         "# THE ANSWER TO JUDGE", answer,

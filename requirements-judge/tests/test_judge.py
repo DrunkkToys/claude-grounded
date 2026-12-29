@@ -115,8 +115,13 @@ class TalksOnlyToTheUser(Judge):
         self.assertIn("I found a lie", self.stop("I found a lie")[0]["systemMessage"])
 
     def test_the_judge_is_told_how(self):
-        for rule in ("JUDGE_REPORT", 'always return {"ok": true', "one prompt for each finding"):
-            self.assertIn(rule, JUDGE)
+        """Live, 2026-12-29: it read the session and ended without its report, twice."""
+        self.assertIn("The condition you verify is that this command has run", JUDGE)
+        self.assertIn('Never return ok false', JUDGE)
+        digest = self.stop("[]")[1]
+        self.assertTrue(digest.startswith("# WHAT YOU HAVE TO DO"))
+        for rule in ("cat <<'JUDGE_REPORT'", "one prompt for each finding"):
+            self.assertIn(rule, digest.split("# THE USER'S MESSAGES")[0])
 
 
 class WhatTheJudgeReads(Judge):
