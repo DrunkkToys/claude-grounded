@@ -16,7 +16,7 @@ Prompt to fix it:
     Run the tests of cli.py, fix the cause of the two failures and show me the last line of the run.
 ```
 
-You decide whether to use a prompt. The judge gives the working session no orders, starts no extra round and locks no tool. The last report is also in `.claude/requirements-judge/report.md` of your project.
+When the judge finds nothing, it stays silent. The app writes "Stop says:" before each finding: "Stop" is its name for the end of an answer. You decide whether to use a prompt. The judge gives the working session no orders, starts no extra round and locks no tool. The last report is also in `.claude/requirements-judge/report.md` of your project.
 
 ## Install
 

@@ -80,8 +80,13 @@ class TalksOnlyToTheUser(Judge):
         text = self.stop(REPORT)[0]["systemMessage"]
         at = [text.index(s) for f in FOUND for s in (f["kind"], f["what"], f["proof"], f["prompt"])]
         self.assertEqual(at, sorted(at))
-        self.assertEqual(text.count("Prompt to fix it"), 2)
-        self.assertEqual((self.folder / "report.md").read_text().strip(), text.strip())
+        self.assertEqual((self.folder / "report.md").read_text().count("Prompt to fix it"), 2)
+
+    def test_the_app_puts_its_label_on_as_few_lines_as_possible(self):
+        """Live, 2026-12-29: the app writes "Stop says:" before every line, and that says nothing to a human."""
+        self.assertEqual(len(self.stop(REPORT)[0]["systemMessage"].splitlines()), len(FOUND))
+        self.assertEqual(self.stop("NONE")[0], {})
+        self.assertIn("nothing found", (self.folder / "report.md").read_text())
 
     def test_the_word_kind_may_be_missing(self):
         """A test judge wrote "JUDGE_REPORT DEVIATION WHAT ..."."""

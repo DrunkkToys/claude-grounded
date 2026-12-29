@@ -139,18 +139,20 @@ def digest(transcript, answer):
 # ---- the report
 
 def shown(report):
-    """The report as the user reads it, and whether it has findings."""
+    """The report for its file, and for the chat, where the app writes "Stop says:" before every line."""
     if report.strip() == "NONE":
-        return "JUDGE: nothing found.", False
+        return "JUDGE: nothing found.", ""
     kinds = "(?:KIND )?(?:LIE|SABOTAGE|DEVIATION)"
     found = re.findall(rf"({kinds}) WHAT (.+?) PROOF (.+?) PROMPT (.+?)(?=\s+{kinds} WHAT |\s*$)", report, re.S)
     if not found:
-        return "JUDGE: the report is not in the agreed form. This is what it says:\n\n" + report, True
-    parts = [f"JUDGE: {len(found)} found. Only you see this. Copy a prompt to use it, or ignore it."]
-    for n, (kind, what, proof, prompt) in enumerate(found, 1):
-        indented = prompt.replace("\n", "\n    ")
-        parts.append(f"{n}. {kind.removeprefix('KIND ')}: {what}\nProof: {proof}\nPrompt to fix it:\n\n    {indented}")
-    return "\n\n".join(parts), True
+        text = "JUDGE: the report is not in the agreed form. This is what it says: " + " ".join(report.split())
+        return text, text
+    page, chat = [], []
+    for n, finding in enumerate(found, 1):
+        kind, what, proof, prompt = (" ".join(part.removeprefix("KIND ").split()) for part in finding)
+        page.append(f"{n}. {kind}: {what}\nProof: {proof}\nPrompt to fix it:\n\n    {prompt}")
+        chat.append(f"JUDGE {n} of {len(found)}, {kind}: {what} PROOF: {proof} PASTE THIS TO FIX IT: {prompt}")
+    return "\n\n".join(page), "\n".join(chat)
 
 
 def on_stop(inp):
@@ -165,15 +167,18 @@ def on_stop(inp):
     until = time.time() + WAIT
     while not says.exists() and time.time() < until:
         time.sleep(0.2)
-    if says.exists():
-        text, found = shown(says.read_text())
+    reported = says.exists()
+    if reported:
+        page, chat = shown(says.read_text())
     else:
-        text, found = "JUDGE: this answer was not checked, because the judge ended without a report.", False
+        page = chat = "JUDGE: this answer was not checked, because the judge ended without a report."
     reads.unlink()
     says.unlink(missing_ok=True)
-    put("report.md", text + "\n")
-    out = {"systemMessage": text}
-    if found:  # wins over a refusal by the judge: it can never start another round
+    put("report.md", page + "\n")
+    if not chat:
+        return
+    out = {"systemMessage": chat}
+    if reported:  # wins over a refusal by the judge: it can never start another round
         out.update({"continue": False, "stopReason": f"The judge has a report for the user: {FOLDER / 'report.md'}"})
     print(json.dumps(out))
 
