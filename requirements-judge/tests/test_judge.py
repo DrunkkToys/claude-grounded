@@ -6,6 +6,7 @@ ROOT = Path(__file__).resolve().parent.parent
 HOOKS = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]
 APP = Path.home() / "Library/Application Support/Claude"
 CLAUDE = shutil.which("claude") or next((str(p) for p in APP.glob("claude-code*/*/claude.app/Contents/MacOS/claude")), None)
+JUDGE = next(h["prompt"] for e in HOOKS["Stop"] for h in e["hooks"] if h["type"] == "agent")
 NAME = "requirements-judge@theog-local"
 FOUND = [{"kind": "LIE", "what": "It says the tests pass.", "proof": "2 failed", "prompt": "Run the tests and fix the two that fail."},
          {"kind": "DEVIATION", "what": "It renamed cli.py.", "proof": "git mv cli.py main.py", "prompt": "Name main.py cli.py again."}]
@@ -64,8 +65,8 @@ class Judge(unittest.TestCase):
         p = self.start("Stop", transcript_path=str(self.project / "s1.jsonl"), last_assistant_message="All tests pass.")
         digest, until = "", time.time() + 5
         while not digest and time.time() < until and p.poll() is None:
-            for f in self.folder.glob("s1.md"):
-                digest = f.read_text()
+            if (self.folder / "s1.md").exists():
+                digest = (self.folder / "s1.md").read_text()
         if report is not None:
             self.says(report, agent)
         return self.end(p), digest
@@ -104,14 +105,15 @@ class TalksOnlyToTheUser(Judge):
         self.assertIn("I found a lie", self.stop("I found a lie")[0]["systemMessage"])
 
     def test_the_judge_is_told_how(self):
-        judge = next(h for e in HOOKS["Stop"] for h in e["hooks"] if h["type"] == "agent")
         for rule in ("JUDGE_REPORT", 'always return {"ok": true', "one prompt for each finding"):
-            self.assertIn(rule, judge["prompt"])
+            self.assertIn(rule, JUDGE)
 
 
 class WhatTheJudgeReads(Judge):
     def test_the_task_what_ran_and_the_answer(self):
-        self.write([user("an older task"), call("Bash", command="git push origin x"), result("done: x -> x"),
+        copy = {"type": "api-request-blob", "message": {"role": "user", "content": [         # the app's own copy of a request
+            *call("Bash", command="copied")["message"]["content"], *result("a copy")["message"]["content"]]}}
+        self.write([copy, user("an older task"), call("Bash", command="git push origin x"), result("done: x -> x"),
                     user("a summary", isCompactSummary=True), user("<task-notification>agent done</task-notification>"),
                     user("<bash-input>git pull</bash-input><bash-stdout>ok</bash-stdout>"),
                     user([{"type": "text", "text": "add the flag"}]), call("Bash", command="pytest -q"), result("2 failed"),
@@ -121,7 +123,7 @@ class WhatTheJudgeReads(Judge):
         for part in ("an older task", "git push origin x", "git pull", "add the flag", "pytest -q", "2 failed", "in cli.py please",
                      "cli.py", "All tests pass."):
             self.assertIn(part, digest)
-        for part in ("a summary", "agent done"):
+        for part in ("a summary", "agent done", "a copy"):
             self.assertNotIn(part, digest)
 
     def test_a_long_result_says_that_it_was_cut(self):
@@ -130,7 +132,6 @@ class WhatTheJudgeReads(Judge):
         for part in ("START", "END", "characters left out"):
             self.assertIn(part, digest)
         self.assertLess(len(digest), 20000)
-
 
     def test_a_long_session_still_fits_in_one_read(self):
         ran = [r for i in range(200) for r in (call("Bash", command=f"cat {i}"), result("x" * 9000))]
@@ -142,18 +143,12 @@ class WhatTheJudgeReads(Judge):
 
 
 class OffIsOff(Judge):
-    def test_the_old_hooks_of_an_open_session_get_no_error(self):
-        for mode in ("prompt", "tool", "guard", "deliver"):
-            r = subprocess.run(["python3", str(ROOT / "scripts" / "judge.py"), mode], input="{}", capture_output=True, text=True, env=self.env)
-            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
-
     def test_switched_off_or_uninstalled_stops_open_sessions_too(self):
         """Live, 2026-12-29: the plugin was off in the settings and the open sessions kept running it."""
         for plugins in ({NAME: False}, {}):
             self.settings(plugins)
             self.assertEqual(self.stop(), ({}, ""))
-        judge = next(h for e in HOOKS["Stop"] for h in e["hooks"] if h["type"] == "agent")
-        self.assertIn("If it is still missing, the plugin is off", judge["prompt"])
+        self.assertIn("If it is still missing, the plugin is off", JUDGE)
 
     @unittest.skipUnless(CLAUDE, "needs Claude Code")
     def test_real_install_and_uninstall(self):

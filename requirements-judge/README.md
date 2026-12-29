@@ -34,7 +34,7 @@ claude plugin disable requirements-judge@theog-local
 claude plugin uninstall requirements-judge@theog-local
 ```
 
-Either one also silences the sessions that are already open. In those, a small check still runs after each answer until you restart Claude Code.
+Either one also silences the sessions that are already open. In those, the judge still starts after each answer, sees that it is off and stops, until you restart Claude Code.
 
 ## How it works
 

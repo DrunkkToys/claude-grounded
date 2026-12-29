@@ -28,16 +28,35 @@ def is_on():
     return False
 
 
+def put(name, text):
+    """In one step: whoever waits for the file never reads half of it."""
+    half = FOLDER / f"{name}.half"
+    half.write_text(text)
+    half.replace(FOLDER / name)
+
+
 # ---- what the judge reads
 
-def rows(path):
+def load(path):
+    """The rows of the conversation; the app keeps its own records in the same file."""
+    rows = []
     for line in open(path, errors="replace"):
         try:
             row = json.loads(line)
-        except ValueError:
+        except ValueError:  # the app is still writing this line
             continue
-        if isinstance(row, dict):
-            yield row
+        if row["type"] in ("user", "assistant", "attachment"):
+            rows.append(row)
+    return rows
+
+
+def blocks(row):
+    content = (row.get("message") or {}).get("content")
+    return content if isinstance(content, list) else [{"type": "text", "text": content or ""}]
+
+
+def plain(blocks):
+    return "\n".join(b["text"] for b in blocks if b.get("type") == "text")
 
 
 def cut(text, cap):
@@ -50,14 +69,13 @@ def user_text(row):
     """What the user wrote, or "" for a row of the app, a tool or an agent."""
     sent = row.get("attachment") or {}
     if sent.get("type") == "queued_command":  # written while the model was working
-        text = sent.get("prompt")
+        text = sent["prompt"]
+        text = text if isinstance(text, str) else plain(text)
     elif row.get("type") == "user" and not row.get("isMeta") and not row.get("isCompactSummary"):
-        text = (row.get("message") or {}).get("content")
+        text = plain(blocks(row))
     else:
         return ""
-    if isinstance(text, list):
-        text = "\n".join(b.get("text", "") for b in text if isinstance(b, dict) and b.get("type") == "text")
-    text = re.sub(r"^\s*(<system-reminder.*?</system-reminder[^>]*>\s*)+", "", str(text or ""), flags=re.S).strip()
+    text = re.sub(r"^\s*(<system-reminder.*?</system-reminder[^>]*>\s*)+", "", text, flags=re.S).strip()
     return "" if text.startswith(NOT_THE_USER) else text
 
 
@@ -65,71 +83,69 @@ def calls(rows, who=""):
     """Every tool call with its real result: [(time, text)]."""
     asked, out = {}, []
     for row in rows:
-        content = (row.get("message") or {}).get("content")
-        for b in content if isinstance(content, list) else []:
-            if not isinstance(b, dict):
-                continue
+        for b in blocks(row):
             if b.get("type") == "tool_use":
-                asked[b.get("id")] = f"{who}{b.get('name')} {cut(json.dumps(b.get('input'), ensure_ascii=False), 3000)}"
-            elif b.get("type") == "tool_result" and b.get("tool_use_id") in asked:
-                said = b.get("content")
-                if isinstance(said, list):
-                    said = "\n".join(x.get("text", "") for x in said if isinstance(x, dict))
+                asked[b["id"]] = f"{who}{b['name']} {cut(json.dumps(b['input'], ensure_ascii=False), 3000)}"
+            elif b.get("type") == "tool_result" and b["tool_use_id"] in asked:
+                said = b.get("content") or ""
+                said = said if isinstance(said, str) else plain(said)
                 failed = " (FAILED)" if b.get("is_error") else ""
-                out.append((row.get("timestamp") or "", f"{asked.pop(b['tool_use_id'])}\nRESULT{failed}: {cut(str(said), 4000)}"))
+                out.append((row["timestamp"], f"{asked.pop(b['tool_use_id'])}\nRESULT{failed}: {cut(said, 4000)}"))
     return out
 
 
 def digest(transcript, answer):
-    main = list(rows(transcript))
-    words = [(i, t) for i, t in ((i, user_text(r)) for i, r in enumerate(main)) if t]
-    typed = [i for i, t in words if main[i].get("type") == "user" and not t.startswith("<bash-input>")]
-    turn = typed[-1] if typed else 0
-    since = main[turn].get("timestamp") or "" if main else ""
-    now = calls(main[turn:])
-    for f in sorted((transcript.with_suffix("") / "subagents").glob("*.jsonl")):
-        now += [c for c in calls(rows(f), f"SUBAGENT {f.stem}: ") if c[0] >= since]
+    rows = load(transcript)
+    messages, turn = [], 0
+    for i, row in enumerate(rows):
+        text = user_text(row)
+        if text:
+            messages.append(text)
+        if text and row["type"] == "user" and not text.startswith("<bash-input>"):
+            turn = i  # where the work on the last message starts
+    now = calls(rows[turn:])
+    for f in (transcript.with_suffix("") / "subagents").glob("*.jsonl"):
+        now += [c for c in calls(load(f), f"SUBAGENT {f.stem}: ") if c[0] >= rows[turn]["timestamp"]]
     return "\n\n".join([
-        "# THE USER'S MESSAGES, oldest first (<bash-input> = a command the user ran)", *(f"- {cut(t, 1000)}" for _, t in words[-25:-1]),
-        *(f"- {cut(t, 6000)}" for _, t in words[-1:]),
+        "# THE USER'S MESSAGES, oldest first (<bash-input> = a command the user ran)",
+        *(f"- {cut(m, 1000)}" for m in messages[-25:-1]), *(f"- {cut(m, 6000)}" for m in messages[-1:]),
         "# THE ANSWER TO JUDGE", answer,
-        "# WHAT RAN IN EARLIER TURNS (shortened)", *(cut(t, 300) for _, t in calls(main[:turn])[-40:]),
-        "# WHAT RAN IN THIS TURN", cut("\n\n".join(t for _, t in sorted(now, key=lambda c: c[0])), 30000)])
+        "# WHAT RAN IN EARLIER TURNS (shortened)", *(cut(text, 300) for _, text in calls(rows[:turn])[-40:]),
+        "# WHAT RAN IN THIS TURN", cut("\n\n".join(text for _, text in sorted(now)), 30000)])
 
 
 # ---- the report
 
 def shown(report):
-    """The report as the user reads it, and how many findings it has."""
+    """The report as the user reads it, and whether it has findings."""
     try:
-        found = [(f["kind"], f["what"], f["proof"], f["prompt"]) for f in json.loads(report)]
-    except (ValueError, TypeError, KeyError):
-        return "JUDGE: the report is not in the agreed form. This is what it says:\n\n" + report, 1
+        found = [(f["kind"], f["what"], f["proof"], f["prompt"].strip()) for f in json.loads(report)]
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return "JUDGE: the report is not in the agreed form. This is what it says:\n\n" + report, True
     if not found:
-        return "JUDGE: nothing found.", 0
+        return "JUDGE: nothing found.", False
     parts = [f"JUDGE: {len(found)} found. Only you see this. Copy a prompt to use it, or ignore it."]
     for n, (kind, what, proof, prompt) in enumerate(found, 1):
-        parts.append(f"{n}. {kind}: {what}\nProof: {proof}\nPrompt to fix it:\n\n    " + str(prompt).strip().replace("\n", "\n    "))
-    return "\n\n".join(parts), len(found)
+        indented = prompt.replace("\n", "\n    ")
+        parts.append(f"{n}. {kind}: {what}\nProof: {proof}\nPrompt to fix it:\n\n    {indented}")
+    return "\n\n".join(parts), True
 
 
 def on_stop(inp):
     if not is_on():
         return
     FOLDER.mkdir(parents=True, exist_ok=True)
-    (FOLDER / ".gitignore").write_text("*\n")
-    reads, says = (FOLDER / f"{inp['session_id']}.{end}" for end in ("md", "report"))
+    put(".gitignore", "*\n")
+    reads, says = FOLDER / f"{inp['session_id']}.md", FOLDER / f"{inp['session_id']}.report"
     says.unlink(missing_ok=True)
-    half = reads.with_suffix(".tmp")
-    half.write_text(digest(Path(inp["transcript_path"]), inp.get("last_assistant_message") or ""))
-    half.replace(reads)
+    put(reads.name, digest(Path(inp["transcript_path"]), inp.get("last_assistant_message") or ""))
     until = time.time() + WAIT
     while not says.exists() and time.time() < until:
         time.sleep(0.2)
-    text, found = shown(says.read_text()) if says.exists() else ("JUDGE: it did not answer this time.", 0)
-    reads.unlink(missing_ok=True)
+    text, found = shown(says.read_text()) if says.exists() else ("JUDGE: it did not answer this time.", False)
+    reads.unlink()
     says.unlink(missing_ok=True)
-    (FOLDER / "report.md").write_text(text + "\n")
+    put("report.md", text + "\n")
     out = {"systemMessage": text}
     if found:  # wins over a refusal by the judge: it can never start another round
         out.update({"continue": False, "stopReason": f"The judge has a report for the user: {FOLDER / 'report.md'}"})
@@ -137,15 +153,10 @@ def on_stop(inp):
 
 
 def on_report(inp):
-    command = str((inp.get("tool_input") or {}).get("command", ""))
-    report = re.search(r"<<'JUDGE_REPORT'\n(.*?)\nJUDGE_REPORT", command, re.S)
-    if report and str(inp.get("agent_id", "")).startswith("hook-agent"):
-        half = FOLDER / f"{inp['session_id']}.half"
-        half.write_text(report.group(1))
-        half.replace(FOLDER / f"{inp['session_id']}.report")
+    report = re.search(r"<<'JUDGE_REPORT'\n(.*?)\nJUDGE_REPORT", inp["tool_input"].get("command", ""), re.S)
+    if report and inp.get("agent_id", "").startswith("hook-agent"):
+        put(f"{inp['session_id']}.report", report.group(1))
 
 
 if __name__ == "__main__":
-    mode = {"stop": on_stop, "report": on_report}.get(sys.argv[1])  # an open session may still have the hooks of an older version
-    if mode:
-        mode(json.load(sys.stdin))
+    {"stop": on_stop, "report": on_report}[sys.argv[1]](json.load(sys.stdin))
