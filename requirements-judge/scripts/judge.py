@@ -136,14 +136,19 @@ def on_stop(inp):
         return
     FOLDER.mkdir(parents=True, exist_ok=True)
     put(".gitignore", "*\n")
-    reads, says = FOLDER / f"{inp['session_id']}.md", FOLDER / f"{inp['session_id']}.report"
+    reads, says, did = (FOLDER / f"{inp['session_id']}.{end}" for end in ("md", "report", "log"))
     says.unlink(missing_ok=True)
+    did.write_text("")
     put(reads.name, digest(Path(inp["transcript_path"]), inp.get("last_assistant_message") or ""))
     until = time.time() + WAIT
     while not says.exists() and time.time() < until:
         time.sleep(0.2)
-    text, found = shown(says.read_text()) if says.exists() else ("JUDGE: it did not answer this time.", False)
+    if says.exists():
+        text, found = shown(says.read_text())
+    else:
+        text, found = f"JUDGE: it did not answer this time. The commands it ran:\n{did.read_text() or 'none'}", False
     reads.unlink()
+    did.unlink()
     says.unlink(missing_ok=True)
     put("report.md", text + "\n")
     out = {"systemMessage": text}
@@ -153,8 +158,14 @@ def on_stop(inp):
 
 
 def on_report(inp):
-    report = re.search(r"<<'JUDGE_REPORT'\n(.*?)\nJUDGE_REPORT", inp["tool_input"].get("command", ""), re.S)
-    if report and inp.get("agent_id", "").startswith("hook-agent"):
+    did = FOLDER / f"{inp['session_id']}.log"
+    if not inp.get("agent_id", "").startswith("hook-agent") or not did.exists():
+        return
+    command = inp["tool_input"].get("command", "")
+    with open(did, "a") as f:
+        f.write(command + "\n")
+    report = re.search(r"<<'JUDGE_REPORT'\n(.*?)\nJUDGE_REPORT", command, re.S)
+    if report:
         put(f"{inp['session_id']}.report", report.group(1))
 
 

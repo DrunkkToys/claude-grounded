@@ -57,7 +57,9 @@ class Judge(unittest.TestCase):
         return json.loads(out) if out.strip() else {}
 
     def says(self, text, agent="hook-agent-1"):
-        command = f"cat <<'JUDGE_REPORT'\n{text}\nJUDGE_REPORT"
+        self.runs(f"cat <<'JUDGE_REPORT'\n{text}\nJUDGE_REPORT", agent)
+
+    def runs(self, command, agent="hook-agent-1"):
         self.assertEqual(self.end(self.start("PreToolUse", tool_name="Bash", tool_input={"command": command}, agent_id=agent)), {})
 
     def stop(self, report=None, agent="hook-agent-1"):
@@ -100,6 +102,14 @@ class TalksOnlyToTheUser(Judge):
 
     def test_only_the_judge_can_report(self):
         self.assertIn("did not answer", self.stop(json.dumps(FOUND), agent="a1")[0]["systemMessage"])
+
+    def test_a_judge_without_a_report_shows_what_it_did(self):
+        """Live, 2026-12-29: the judge ran for 11 seconds, no report came, and nothing said why."""
+        p = self.start("Stop", transcript_path=str(self.project / "s1.jsonl"))
+        while not (self.folder / "s1.md").exists():
+            time.sleep(0.01)
+        self.runs("git log -3")
+        self.assertIn("git log -3", self.end(p)["systemMessage"])
 
     def test_a_report_that_is_no_json_is_shown_as_it_is(self):
         self.assertIn("I found a lie", self.stop("I found a lie")[0]["systemMessage"])
