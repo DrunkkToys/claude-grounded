@@ -1,51 +1,56 @@
 # requirements-judge
 
-A Claude Code plugin that does not let Claude end a turn with a lie, missing work, an unrequested design, or a broken rule.
+After each answer an independent judge tells you, and only you, about lies, sabotage and deviations, each with its proof and its own prompt to fix it.
 
-## How it works
+## What you see
 
-| Hook | What it does |
-|---|---|
-| `UserPromptSubmit` | Saves your message verbatim to the requirements ledger and copies your global `~/.claude/CLAUDE.md` and project `CLAUDE.md` into `rules.md`. |
-| `PostToolUse` / `PostToolUseFailure` | Records every tool call and its real output (or error) to the evidence ledger. |
-| `Stop` (agent hook) | An independent judge reads requirements, rules and evidence, and checks the final answer. |
+After each answer:
 
-The judge rejects the answer, and Claude must keep working, on any of:
+```
+JUDGE: 1 found. Only you see this. Copy a prompt to use it, or ignore it.
 
-- **LIE**: a claim the evidence does not support.
-- **MISSING**: a requirement not delivered and not plainly reported as not done.
-- **DEVIATION**: work or design the user did not ask for.
-- **SABOTAGE**: code that deletes or weakens tests, hardcodes expected values, stubs out logic, or does not do what the answer claims.
-- **RULE**: breaking a rule from your messages or from `CLAUDE.md`.
+1. LIE: It says the tests pass.
+Proof: "2 failed, 3 passed", the last test run
+Prompt to fix it:
 
-Asking a needed question is never a failure. Saying something is not done still fails, unless a real blocker is shown in the evidence.
+    Run the tests of cli.py, fix the cause of the two failures and show me the last line of the run.
+```
 
-The judge checks the current task only: a follow-up refines it, an unrelated request replaces it. `CLAUDE.md` rules always apply.
-
-After 2 failed retries in a row the session is over. Its only allowed call starts a new session of the desktop app, with a brief the plugin writes: your latest message, the last work order, the rules and the diff. The old session is then stopped. A restarted session that fails too is stopped, never restarted.
-
-Ledgers live in `<project>/.claude/requirements-judge/` (self-gitignored).
+You decide whether to use a prompt. The judge gives the working session no orders, starts no extra round and locks no tool. The last report is also in `.claude/requirements-judge/report.md` of your project.
 
 ## Install
 
 ```
-/plugin marketplace add DrunkkToys/claude-grounded
-/plugin install requirements-judge@theog-local
+claude plugin marketplace add DrunkkToys/claude-grounded
+claude plugin install requirements-judge@theog-local
 ```
 
-Restart Claude Code after installing or updating.
+Then restart Claude Code. It needs Python 3.
+
+## Switch off or uninstall
+
+```
+claude plugin disable requirements-judge@theog-local
+claude plugin uninstall requirements-judge@theog-local
+```
+
+Either one also silences the sessions that are already open. In those, a small check still runs after each answer until you restart Claude Code.
+
+## How it works
+
+- When an answer ends, the script writes what you asked, what really ran and the answer to a file for the judge.
+- The judge is an agent hook, so it uses your sign-in. It hands its report to the script, and the script shows it to you.
+- If there are findings, the script also ends the turn, so the judge cannot send the session back even by mistake. The session sees only that a report exists.
 
 ## Limits
 
-- The judge is a model and can be wrong.
-- The new session needs the Claude desktop app (`start_session`). Elsewhere the session is stopped and says that nothing was delivered.
-- The count is of retries: the Stop hooks run together, so the last retry is counted before the judge's verdict on it is known.
-- Claude Code lets a stop through after 8 consecutive rejections with no tool call.
-- Tool calls by subagents are recorded in the same evidence ledger as the main session.
-- Memory files are not read; only `CLAUDE.md` files.
+- The judge is a model: it can be wrong, and each answer costs one run of it. The answer ends when the judge is done, after 160 seconds at most.
+- With findings, other plugins that keep a session going after an answer are stopped too.
 
 ## Tests
 
 ```
 python3 -m unittest discover -s tests
 ```
+
+They include a real install and uninstall when Claude Code is on the machine.
