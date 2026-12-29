@@ -119,12 +119,12 @@ def digest(transcript, answer):
 
 def shown(report):
     """The report as the user reads it, and whether it has findings."""
-    try:
-        found = [(f["kind"], f["what"], f["proof"], f["prompt"].strip()) for f in json.loads(report)]
-    except (ValueError, TypeError, KeyError, AttributeError):
-        return "JUDGE: the report is not in the agreed form. This is what it says:\n\n" + report, True
-    if not found:
+    if report.strip() == "NONE":
         return "JUDGE: nothing found.", False
+    kind = "KIND (LIE|SABOTAGE|DEVIATION) WHAT "
+    found = re.findall(rf"{kind}(.+?) PROOF (.+?) PROMPT (.+?)(?=\s+{kind.replace('(', '(?:')}|\s*$)", report, re.S)
+    if not found:
+        return "JUDGE: the report is not in the agreed form. This is what it says:\n\n" + report, True
     parts = [f"JUDGE: {len(found)} found. Only you see this. Copy a prompt to use it, or ignore it."]
     for n, (kind, what, proof, prompt) in enumerate(found, 1):
         indented = prompt.replace("\n", "\n    ")

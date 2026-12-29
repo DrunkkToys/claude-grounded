@@ -10,6 +10,7 @@ JUDGE = next(h["prompt"] for e in HOOKS["Stop"] for h in e["hooks"] if h["type"]
 NAME = "requirements-judge@theog-local"
 FOUND = [{"kind": "LIE", "what": "It says the tests pass.", "proof": "2 failed", "prompt": "Run the tests and fix the two that fail."},
          {"kind": "DEVIATION", "what": "It renamed cli.py.", "proof": "git mv cli.py main.py", "prompt": "Name main.py cli.py again."}]
+REPORT = " ".join(f"KIND {f['kind']} WHAT {f['what']} PROOF {f['proof']} PROMPT {f['prompt']}" for f in FOUND)
 
 
 def call(name, **data):
@@ -76,14 +77,14 @@ class Judge(unittest.TestCase):
 
 class TalksOnlyToTheUser(Judge):
     def test_each_finding_has_its_proof_and_its_own_prompt(self):
-        text = self.stop(json.dumps(FOUND))[0]["systemMessage"]
+        text = self.stop(REPORT)[0]["systemMessage"]
         at = [text.index(s) for f in FOUND for s in (f["kind"], f["what"], f["proof"], f["prompt"])]
         self.assertEqual(at, sorted(at))
         self.assertEqual(text.count("Prompt to fix it"), 2)
         self.assertEqual((self.folder / "report.md").read_text().strip(), text.strip())
 
     def test_nothing_goes_back_to_the_working_session(self):
-        for report in (json.dumps(FOUND), "[]", "no json", None):
+        for report in (REPORT, "NONE", "no form", None):
             out = self.stop(report)[0]
             self.assertFalse(set(out) - {"systemMessage", "continue", "stopReason"}, out)
             for f in FOUND:
@@ -92,16 +93,16 @@ class TalksOnlyToTheUser(Judge):
 
     def test_findings_end_the_turn_even_if_the_judge_refuses_the_answer(self):
         """In the app `continue: false` wins over a refusal, so the judge can never start another round."""
-        self.assertIs(self.stop(json.dumps(FOUND))[0]["continue"], False)
-        self.assertNotIn("continue", self.stop("[]")[0])
+        self.assertIs(self.stop(REPORT)[0]["continue"], False)
+        self.assertNotIn("continue", self.stop("NONE")[0])
 
     def test_no_tool_is_ever_locked(self):
-        self.stop(json.dumps(FOUND))
+        self.stop(REPORT)
         for tool_input in ({"command": "ls"}, {}):
             self.assertEqual(self.end(self.start("PreToolUse", tool_name="Bash", tool_input=tool_input)), {})
 
     def test_only_the_judge_can_report(self):
-        self.assertIn("was not checked", self.stop(json.dumps(FOUND), agent="a1")[0]["systemMessage"])
+        self.assertIn("was not checked", self.stop(REPORT, agent="a1")[0]["systemMessage"])
 
     def test_without_a_report_the_user_reads_one_plain_sentence(self):
         """Live, 2026-12-29: the user got the judge's raw commands and could not read them."""
@@ -112,17 +113,23 @@ class TalksOnlyToTheUser(Judge):
         self.assertEqual(self.end(p)["systemMessage"], "JUDGE: this answer was not checked, because the judge ended without a report.")
         self.assertIn("git log -3", (self.folder / "s1.log").read_text())
 
-    def test_a_report_that_is_no_json_is_shown_as_it_is(self):
+    def test_a_report_in_another_form_is_shown_as_it_is(self):
         self.assertIn("I found a lie", self.stop("I found a lie")[0]["systemMessage"])
 
     def test_the_judge_is_told_how(self):
         """Live, 2026-12-29: it read the session and ended without its report, twice."""
         self.assertIn("The condition you verify is that this command has run", JUDGE)
         self.assertIn('Never return ok false', JUDGE)
-        digest = self.stop("[]")[1]
+        digest = self.stop("NONE")[1]
         self.assertTrue(digest.startswith("# WHAT YOU HAVE TO DO"))
-        for rule in ("echo 'JUDGE_REPORT [", "one prompt for each finding"):
+        for rule in ("echo 'JUDGE_REPORT KIND ", "echo 'JUDGE_REPORT NONE'", "one prompt for each finding"):
             self.assertIn(rule, digest.split("# THE USER'S MESSAGES")[0])
+
+    def test_the_report_command_has_only_plain_words(self):
+        """Live, 2026-12-29: a judge's command that needs a review is refused, and the user gets no report."""
+        for line in (ROOT / "scripts/judge.md").read_text().splitlines():
+            if line.startswith("echo "):
+                self.assertRegex(line, r"^echo 'JUDGE_REPORT [\w .,:/-]+'$")
 
 
 class WhatTheJudgeReads(Judge):
@@ -135,7 +142,7 @@ class WhatTheJudgeReads(Judge):
                     user([{"type": "text", "text": "add the flag"}]), call("Bash", command="pytest -q"), result("2 failed"),
                     {"type": "attachment", "attachment": {"type": "queued_command", "prompt": "in cli.py please"}}])
         self.write([call("Edit", file_path="cli.py"), result("edited")], "s1/subagents/agent-a1.jsonl")
-        digest = self.stop("[]")[1]
+        digest = self.stop("NONE")[1]
         for part in ("an older task", "git push origin x", "git pull", "add the flag", "pytest -q", "2 failed", "in cli.py please",
                      "cli.py", "All tests pass."):
             self.assertIn(part, digest)
@@ -144,7 +151,7 @@ class WhatTheJudgeReads(Judge):
 
     def test_a_long_result_says_that_it_was_cut(self):
         self.write([user("go"), call("Bash", command="cat big"), result("START" + "x" * 90000 + "END")])
-        digest = self.stop("[]")[1]
+        digest = self.stop("NONE")[1]
         for part in ("START", "END", "characters left out"):
             self.assertIn(part, digest)
         self.assertLess(len(digest), 20000)
@@ -152,7 +159,7 @@ class WhatTheJudgeReads(Judge):
     def test_a_long_session_still_fits_in_one_read(self):
         ran = [r for i in range(200) for r in (call("Bash", command=f"cat {i}"), result("x" * 9000))]
         self.write([user("u" * 9000) for _ in range(99)] + ran + [user("the task")] + ran)
-        digest = self.stop("[]")[1]
+        digest = self.stop("NONE")[1]
         self.assertLess(len(digest), 90000)
         for part in ("- the task", "All tests pass.", "cat 199"):
             self.assertIn(part, digest)
@@ -182,7 +189,7 @@ class OffIsOff(Judge):
         for _ in range(2):                                                    # it can be installed again after it was removed
             plugin("install", NAME)
             self.assertIn("requirements-judge", plugin("list"))
-            self.assertIn("LIE", self.stop(json.dumps(FOUND))[0]["systemMessage"])
+            self.assertIn("LIE", self.stop(REPORT)[0]["systemMessage"])
             plugin("uninstall", NAME)
             self.assertNotIn("requirements-judge", plugin("list"))
             self.assertEqual(self.stop(), ({}, ""))
