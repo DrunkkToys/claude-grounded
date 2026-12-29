@@ -101,15 +101,16 @@ class TalksOnlyToTheUser(Judge):
             self.assertEqual(self.end(self.start("PreToolUse", tool_name="Bash", tool_input=tool_input)), {})
 
     def test_only_the_judge_can_report(self):
-        self.assertIn("did not answer", self.stop(json.dumps(FOUND), agent="a1")[0]["systemMessage"])
+        self.assertIn("was not checked", self.stop(json.dumps(FOUND), agent="a1")[0]["systemMessage"])
 
-    def test_a_judge_without_a_report_shows_what_it_did(self):
-        """Live, 2026-12-29: the judge ran for 11 seconds, no report came, and nothing said why."""
+    def test_without_a_report_the_user_reads_one_plain_sentence(self):
+        """Live, 2026-12-29: the user got the judge's raw commands and could not read them."""
         p = self.start("Stop", transcript_path=str(self.project / "s1.jsonl"))
         while not (self.folder / "s1.md").exists():
             time.sleep(0.01)
         self.runs("git log -3")
-        self.assertIn("git log -3", self.end(p)["systemMessage"])
+        self.assertEqual(self.end(p)["systemMessage"], "JUDGE: this answer was not checked, because the judge ended without a report.")
+        self.assertIn("git log -3", (self.folder / "s1.log").read_text())
 
     def test_a_report_that_is_no_json_is_shown_as_it_is(self):
         self.assertIn("I found a lie", self.stop("I found a lie")[0]["systemMessage"])

@@ -147,9 +147,8 @@ def on_stop(inp):
     if says.exists():
         text, found = shown(says.read_text())
     else:
-        text, found = f"JUDGE: it did not answer this time. The commands it ran:\n{did.read_text() or 'none'}", False
+        text, found = "JUDGE: this answer was not checked, because the judge ended without a report.", False
     reads.unlink()
-    did.unlink()
     says.unlink(missing_ok=True)
     put("report.md", text + "\n")
     out = {"systemMessage": text}
