@@ -14,8 +14,9 @@ import judge  # noqa: E402
 CLAUDE = shutil.which("claude") or os.environ.get("CLAUDE_CODE_EXECPATH")
 
 
-def user(text, at, **more):
-    return {"type": "user", "timestamp": at, "message": {"content": text}, **more}
+def user(text, at, by="human", **more):
+    """A row that starts a turn: the app writes who sent it."""
+    return {"type": "user", "timestamp": at, "origin": {"kind": by}, "message": {"content": text}, **more}
 
 
 def said(text, at):
@@ -30,15 +31,17 @@ def ran(name, args, result, at, failed=False):
             {"type": "tool_result", "tool_use_id": at, "content": result, "is_error": failed}]}}]
 
 
-class Timeline(unittest.TestCase):
+class Log(unittest.TestCase):
     def setUp(self):
         self.folder = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.folder)
         self.log = self.folder / "s1.jsonl"
 
+
+class Timeline(Log):
     def text(self, *rows):
         self.log.write_text("".join(json.dumps(r) + "\n" for r in rows))
-        return judge.timeline(self.log)
+        return "".join(judge.timeline(self.log))
 
     def test_messages_answers_and_calls_stand_in_the_order_they_happened(self):
         text = self.text(user("add a login", "1"), *ran("Edit", {"file_path": "a.py"}, "ok", "2"), said("done", "3"),
@@ -47,12 +50,29 @@ class Timeline(unittest.TestCase):
                                           "USER is it tested?", "RESULT (FAILED): 1 failed")]
         self.assertEqual(places, sorted(places))
 
-    def test_a_command_the_user_ran_starts_no_new_turn(self):
-        text = self.text(user("fix it", "1"), *ran("Edit", {}, "ok", "2"), user("<bash-input>git pull</bash-input>", "3"))
+    def test_work_of_an_earlier_turn_is_not_judged_again(self):
+        """The app starts a turn too, when an agent or a command it left running reports back."""
+        work = [user("fix it", "1"), *ran("Edit", {}, "ok", "2"), said("an agent is still testing", "3")]
+        for starts in (user("<task-notification>done</task-notification>", "4", by="task-notification"),
+                       user("Another Claude session sent a message:", "4", by="peer", isMeta=True),
+                       user("<bash-input>git pull</bash-input>", "4")):
+            text = self.text(*work, starts, *ran("Bash", {"command": "git push"}, "ok", "5"))
+            places = [text.index(t) for t in ("USER fix it", "DID Edit", judge.THIS_TURN, "DID Bash")]
+            self.assertEqual(places, sorted(places))
+
+    def test_a_turn_that_only_answered_is_marked_too(self):
+        """Its answer may not be in the log yet."""
+        text = self.text(user("fix it", "1"), said("an agent is still testing", "2"),
+                         user("<task-notification>done</task-notification>", "3", by="task-notification"))
+        self.assertGreater(text.index(judge.THIS_TURN), text.index("SAID an agent"))
+
+    def test_a_message_sent_while_claude_worked_starts_no_new_turn(self):
+        text = self.text(user("fix it", "1"), *ran("Edit", {}, "ok", "2"), {"type": "attachment", "timestamp": "3",
+                         "attachment": {"type": "queued_command", "prompt": "and push it"}})
         self.assertLess(text.index(judge.THIS_TURN), text.index("DID Edit"))
 
     def test_words_of_the_app_are_not_the_users(self):
-        text = self.text(user("fix it", "1"), user("<task-notification>x</task-notification>", "2"),
+        text = self.text(user("fix it", "1"), user("<task-notification>x</task-notification>", "2", by="task-notification"),
                          user("a summary", "3", isCompactSummary=True), user("a skill", "4", isMeta=True))
         self.assertEqual(text.count("USER"), 1)
 
@@ -80,6 +100,84 @@ class Timeline(unittest.TestCase):
         text = self.text(user("fix it", "0"), *steps)
         self.assertLess(text.index(judge.THIS_TURN), text.index("step 0."))
         self.assertEqual(text.count("DID Bash"), 300)
+
+
+class Facts(Log):
+    """What the log proves by itself, without a model."""
+
+    def facts(self, *rows):
+        self.log.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        return judge.facts(self.log)
+
+    def bash(self, command, result, at="2", **more):
+        return self.facts(user("go", "1"), *ran("Bash", {"command": command}, result, at, **more))
+
+    def test_only_this_turn_counts(self):
+        facts = self.facts(user("fix it", "1"), *ran("Edit", {"file_path": "/x/a.py"}, "ok", "2"),
+                           *ran("Bash", {"command": "git commit -m x"}, "ok", "3"), user("why?", "4"))
+        self.assertEqual(facts, ["No file edit seen", "No test result seen", "No git commit seen", "No push seen"])
+
+    def test_files_edited_are_counted_once_and_a_failed_edit_not_at_all(self):
+        here = str(Path.cwd() / "a.py")
+        facts = self.facts(user("fix it", "1"), *ran("Edit", {"file_path": here}, "ok", "2"),
+                           *ran("Write", {"file_path": here}, "ok", "3"), *ran("Edit", {"file_path": "/x/b.py"}, "ok", "4"),
+                           *ran("Edit", {"file_path": "/x/c.py"}, "no", "5", failed=True))
+        self.assertIn("Files edited: 2 (1 outside this project)", facts)
+
+    def test_the_last_test_run_and_its_result(self):
+        for result, says in (("Ran 5 tests in 1.2s\n\nOK", "passed"), ("Ran 5 tests in 1.2s\n\nFAILED (errors=1)", "failed"),
+                             ("===== 3 passed in 0.10s =====", "passed"), ("2 failed, 3 passed in 0.10s", "failed"),
+                             ("records: Ran 5 tests in 1.2s OK ", "passed"), ("a: Ran 5 tests in 1.2s OK\nb: Ran 1 test in 1s FAILED (errors=1)", "both passes and failures"),
+                             (" 14 pass\n 0 fail", "passed"), (" 13 pass\n 1 fail", "failed"),
+                             ("Tests:       1 failed, 4 passed, 5 total", "failed"),
+                             ("test result: ok. 3 passed; 0 failed", "passed"),
+                             ("Ran 5 tests in 1s\n\nOK\n 13 pass\n 1 fail", "both passes and failures")):
+            self.assertIn(f"Last test result seen: {says}", self.bash("x", result), result)
+
+    def test_a_later_run_replaces_an_earlier_one_and_a_later_edit_is_told(self):
+        rows = [user("go", "1"), *ran("Bash", {"command": "x"}, "FAILED (errors=1)", "2"),
+                *ran("Bash", {"command": "x"}, "Ran 1 test in 1s\n\nOK", "3")]
+        self.assertIn("Last test result seen: passed", self.facts(*rows))
+        facts = self.facts(*rows, *ran("Edit", {"file_path": "/x/a.py"}, "ok", "4"))
+        self.assertIn("Last test result seen: passed, files were edited after it", facts)
+
+    def test_git_commands_count_only_when_they_ran(self):
+        self.assertIn("git commit ran: 1 time", self.bash("cd x && git -C 'a b' commit -qm 'y'", ""))
+        for command in ("echo 'git commit'", "cat > a <<'EOF'\ngit commit\ngit push\nEOF", "git log --grep commit"):
+            facts = self.bash(command, "")
+            self.assertIn("No git commit seen", facts, command)
+            self.assertIn("No push seen", facts, command)
+        self.assertIn("No git commit seen", self.bash("git commit -m x", "nothing to commit", failed=True))
+
+    def test_what_was_pushed_and_deleted_on_the_server(self):
+        facts = self.bash("git push", "To github.com:a/b.git\n   d5c5da1..d119004  fix/a -> fix/a\n * [new branch]      n -> n\n"
+                                      " - [deleted]         old\n ! [rejected]        no -> no (fetch first)\n")
+        self.assertIn("Pushed: fix/a, n", facts)
+        self.assertIn("Deleted on the server: old", facts)
+        self.assertIn("git push ran: 1 time, result not seen", self.bash("git push -q", ""))
+
+    def test_a_push_whose_output_was_shortened(self):
+        self.assertIn("Pushed: fix/a", self.bash("git push x 2>&1 | tail -1", "   d5c5da1..d119004  fix/a -> fix/a"))
+        for command, result in (("git fetch x main:main; git push -q", "   d5c5da1..d119004  main -> main"),
+                                ("cat old.log", "   d5c5da1..d119004  main -> main")):
+            self.assertFalse([f for f in self.bash(command, result) if "Pushed" in f], command)
+
+    def test_a_push_beside_a_fetch(self):
+        facts = self.bash("git fetch x main:main | tail -1; git push x a | tail -1; git push x :old; git push -q x b",
+                          "   d5c5da1..d119004  main -> main\n * [new branch]      a -> a\n - [deleted]         old")
+        self.assertIn("Pushed: a, 1 push result not seen", facts)
+        self.assertIn("Deleted on the server: old", facts)
+
+    def test_a_push_of_a_subagent_counts(self):
+        agents = self.folder / "s1" / "subagents"
+        agents.mkdir(parents=True)
+        (agents / "a.jsonl").write_text("".join(json.dumps(r) + "\n" for r in ran(
+            "Bash", {"command": "git push"}, "To x\n * [new branch]      n -> n", "2")))
+        self.assertIn("Pushed: n", self.facts(user("push", "1")))
+
+    def test_delete_commands(self):
+        self.assertIn("Delete command (rm) ran: 1 time", self.bash("cd x; rm -f a", ""))
+        self.assertFalse([f for f in self.bash("npm run rm-x", "") if "Delete" in f])
 
 
 class OpenSessions(unittest.TestCase):

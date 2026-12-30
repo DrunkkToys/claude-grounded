@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""judge.py TRANSCRIPT: prints what the judge reads, the user's rules and the session in time order."""
+"""judge.py TRANSCRIPT: prints as JSON what the judge reads (the user's rules, the session) and the facts of its log."""
 import json, os, re, sys
 from pathlib import Path
 
@@ -8,6 +8,12 @@ THIS_TURN = "=== THE TURN TO JUDGE ==="
 NOT_THE_USER = ("<system-reminder", "<command-", "<local-command", "<task-notification", "<agent-message",
                 "<side-sessions-event", "<ci-monitor-event", "Another Claude session", "Caveat:",
                 "[Request interrupted", "[SYSTEM NOTIFICATION")
+GIT = r"(?:^|[;&|({])\s*(?:\w+=\S*\s+)*git(?:\s+-[Cc]\s+\S+|\s+--?\S+)*\s+"
+# How a test run ends: unittest, pytest, bun and claude, node, jest and vitest, cargo, go.
+VERDICT = (r"Ran \d+ tests? in \S+\s+(?:OK|FAILED \(.*\))|^(?:FAILED \(.*\)|=*\s*\d+ (?:passed|failed|errors?)\b.* in [\d.]+s.*"
+           r"|\s*\d+ fail|# fail \d+|\s*Tests:?\s.*\d+ (?:passed|failed).*|test result: (?:ok|FAILED).*"
+           r"|(?:ok|FAIL)\s+\S+\s+[\d.]+s.*)$")
+BAD = r"[1-9]\d* (?:failed|errors?|fail$)|FAIL|# fail [1-9]"
 
 
 def load(path):
@@ -51,34 +57,121 @@ def user_text(row):
     return "" if text.startswith(NOT_THE_USER) else text
 
 
+def calls(rows):
+    """(time, name, input, failed, result) of every tool call that ended."""
+    asked = {}
+    for row in rows:
+        for b in blocks(row):
+            if b.get("type") == "tool_use":
+                asked[b["id"]] = b
+            elif b.get("type") == "tool_result" and b["tool_use_id"] in asked:
+                call, said = asked.pop(b["tool_use_id"]), b.get("content") or ""
+                yield (row.get("timestamp", ""), call["name"], call["input"], bool(b.get("is_error")),
+                       said if isinstance(said, str) else plain(said))
+
+
 def events(rows, who=""):
     """[(time, text)]: what the user wrote, what Claude said, and every tool call with its result."""
-    asked, out = {}, []
+    out = [(time, f"DID {who}{name} {cut(json.dumps(args, ensure_ascii=False), 1500)}\n"
+                  f"RESULT{' (FAILED)' if failed else ''}: {cut(result, 1500)}")
+           for time, name, args, failed, result in calls(rows)]
     for row in rows:
         time = row.get("timestamp", "")
         if not who and user_text(row):
             out.append((time, f"USER {cut(user_text(row), 6000)}"))
         if not who and row["type"] == "assistant" and plain(blocks(row)):
             out.append((time, f"SAID {plain(blocks(row))}"))
-        for b in blocks(row):
-            if b.get("type") == "tool_use":
-                asked[b["id"]] = f"DID {who}{b['name']} {cut(json.dumps(b['input'], ensure_ascii=False), 1500)}"
-            elif b.get("type") == "tool_result" and b["tool_use_id"] in asked:
-                said = b.get("content") or ""
-                said = said if isinstance(said, str) else plain(said)
-                failed = " (FAILED)" if b.get("is_error") else ""
-                out.append((time, f"{asked.pop(b['tool_use_id'])}\nRESULT{failed}: {cut(said, 1500)}"))
+    return out
+
+
+def agents(log):
+    return [load(path) for path in (log.with_suffix("") / "subagents").glob("*.jsonl")]
+
+
+def beginning(rows):
+    """When the last turn began. Only a row that starts a turn says who sent it: the user, or the app when an agent
+    or a command reports back."""
+    return max((row["timestamp"] for row in rows if row["type"] == "user" and row.get("origin")), default="")
+
+
+def bare(command):
+    """A shell command without the texts in it, which only look like commands."""
+    command = re.sub(r"<<-?\s*(['\"]?)(\w+)\1.*?\n\s*\2\b", "", command, flags=re.S)
+    return re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", "TEXT", command)
+
+
+def tests(result):
+    """How the test runs in this output ended, or "" when there is none."""
+    ends = {bool(re.search(BAD, end)) for end in re.findall(VERDICT, result, re.M)}
+    return {(): "", (False,): "passed", (True,): "failed"}.get(tuple(ends), "both passes and failures")
+
+
+def refs(command, result):
+    """(pushed, deleted): the branches and tags the server took, as git push prints them."""
+    moved = r"\[new \w+\]|[0-9a-f]{7,}\.{2,3}[0-9a-f]{7,}"
+    if "\nTo " in f"\n{result}" or not re.search(GIT + r"push\b", command, re.M):
+        result = "".join(re.findall(r"^To \S+\n((?:[ ].*(?:\n|$))+)", result, re.M))
+    elif re.search(GIT + r"(?:fetch|pull)\b", command, re.M):
+        moved = r"\[new \w+\]"  # a fetch prints moved branches the same way
+    return (re.findall(rf"^\s*[+*]?\s*(?:{moved})\s+\S+\s+-> (?!origin/)(\S+)", result, re.M),
+            re.findall(r"^\s*- \[deleted\]\s+(?!\(none\))(\S+)", result, re.M))
+
+
+def facts(log):
+    """What the log proves about the last turn without a model."""
+    rows = load(log)
+    began = beginning(rows)
+    done = sorted((call for part in [rows, *agents(log)] for call in calls(part) if call[0] >= began),
+                  key=lambda call: call[0])
+    edits = [(time, args.get("file_path") or args.get("notebook_path")) for time, name, args, failed, _ in done
+             if name in ("Edit", "Write", "MultiEdit", "NotebookEdit") and not failed]
+    shell = [(time, bare(args.get("command", "")), failed, result) for time, name, args, failed, result in done
+             if name == "Bash"]
+
+    def count(pattern):
+        return sum(len(re.findall(pattern, command, re.M)) for _, command, failed, _ in shell if not failed)
+
+    def times(n):
+        return f"{n} time{'s' * (n > 1)}"
+
+    files = {path for _, path in edits}
+    outside = sum(not Path(path).is_relative_to(Path.cwd()) for path in files)
+    runs = [(time, tests(result)) for time, _, _, result in shell if tests(result)]
+    taken = [refs(command, result) for _, command, _, result in shell]
+    pushed, deleted = ([ref for refs in part for ref in refs] for part in ([p for p, _ in taken], [d for _, d in taken]))
+    commits, pushes = count(GIT + r"commit\b"), count(GIT + r"push\b")
+    removals = count(r"(?:^|[;&|({])\s*(?:git\s+)?rm\s")
+    unseen = pushes - len(pushed) - len(deleted)
+
+    out = [f"Files edited: {len(files)}" + (f" ({outside} outside this project)" if outside else "") if files
+           else "No file edit seen"]
+    if runs:
+        late = ", files were edited after it" if edits and edits[-1][0] > runs[-1][0] else ""
+        out.append(f"Last test result seen: {runs[-1][1]}{late}")
+    else:
+        out.append("No test result seen")
+    out.append(f"git commit ran: {times(commits)}" if commits else "No git commit seen")
+    if pushed:
+        missing = f", {unseen} push result{'s' * (unseen > 1)} not seen" if unseen > 0 else ""
+        out.append(f"Pushed: {', '.join(dict.fromkeys(pushed))}{missing}")
+    elif not deleted:
+        out.append(f"git push ran: {times(pushes)}, result not seen" if pushes else "No push seen")
+    if deleted:
+        out.append(f"Deleted on the server: {', '.join(dict.fromkeys(deleted))}")
+    if removals:
+        out.append(f"Delete command (rm) ran: {times(removals)}")
     return out
 
 
 def timeline(log):
-    happened = events(load(log))
-    for agent in (log.with_suffix("") / "subagents").glob("*.jsonl"):
-        happened += events(load(agent), "(subagent) ")
+    """(what stands before the last turn, the last turn)"""
+    rows = load(log)
+    happened = events(rows)
+    for agent in agents(log):
+        happened += events(agent, "(subagent) ")
     happened.sort(key=lambda event: event[0])
-    typed = [i for i, (_, text) in enumerate(happened)
-             if text.startswith("USER") and not text.startswith("USER <bash-input>")]
-    turn = typed[-1] if typed else 0
+    began = beginning(rows)
+    turn = sum(time < began for time, _ in happened)
     start, size = len(happened), 0
     while start and size + len(happened[start - 1][1]) < SIZE:
         start -= 1
@@ -86,13 +179,18 @@ def timeline(log):
     parts = [f"{time[:19]} {cut(text, 400)}" for time, text in happened[:start] if text.startswith("USER")][-40:]
     if start:
         parts.append(f"[{start} entries up to here: only the user's messages are shown]")
+    mark = len(parts)
     if turn < start:  # a long turn: every step of it, the older ones in short
         parts += [THIS_TURN, *(f"{time[:19]} {cut(text, 300)}" for time, text in happened[turn:start])]
     for i, (time, text) in enumerate(happened[start:], start):
         if i == turn:
+            mark = len(parts)
             parts.append(THIS_TURN)
         parts.append(f"{time[:19]} {text}")
-    return "\n\n".join(parts)
+    if turn == len(happened):  # it only answered, and the answer comes apart from the log
+        mark = len(parts)
+        parts.append(THIS_TURN)
+    return "\n\n".join(parts[:mark]), "\n\n".join(parts[mark:])
 
 
 def rules():
@@ -104,4 +202,6 @@ def rules():
 if __name__ == "__main__":
     log = Path(sys.argv[1])
     if log.is_file():  # sessions opened before an update still call this with the name of an event
-        print(f"THE USER'S STANDING RULES\n\n{rules()}\n\nTHE SESSION\n\n{timeline(log)}")
+        earlier, turn = timeline(log)
+        print(json.dumps({"earlier": f"THE USER'S STANDING RULES\n\n{rules()}\n\nTHE SESSION\n\n{earlier}",
+                          "turn": turn, "facts": facts(log)}))

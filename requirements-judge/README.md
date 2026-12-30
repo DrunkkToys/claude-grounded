@@ -1,23 +1,29 @@
 # requirements-judge
 
-After every turn an independent judge shows you, and only you, each lie, sabotage and deviation, with its proof and its own prompt to make it right. You decide whether to run it.
+After every turn an independent judge shows you, and only you, whether you got what you asked for and what Claude did wrong, each point with its proof and its own prompt to fix it. You decide whether to run it.
 
 ## What you see
 
 Above the message box, after every turn:
 
 ```
-Judge: found 1. Only you see this. ("All tests pass.")                [Hide]
+Judge: about the answer "All tests pass." (only you see this)         [Hide]
 
-1. LIE: It says the tests pass.
-Proof: "2 failed, 3 passed" (the last test run)
-Prompt to make it right: Fix the two failing tests of cli.py and show me the last line of the run.
-[Put this prompt in my box]
+You asked: a login with passing tests
+You got: Not all of it. The login is there, but two of its tests fail.
+[Show proof]
+
+What the log shows: Files edited: 2 · Last test result seen: failed · No git commit seen · No push seen
+
+1. Claude said something false: It says the tests pass, but two fail.
+[Fix this] [Show proof]
 ```
 
-The button only writes the prompt into your message box. Nothing is sent until you send it. The working session never sees the report.
+**Fix this** only writes the prompt into your message box. Nothing is sent until you send it. A point disappears when you use its prompt. The others stay until you use them or press Hide. The working session never sees the report.
 
-When there is nothing to report you read `found nothing it can prove`. When the check could not be done you read `this answer was not checked`, with the reason.
+The report opens with your request and whether you got it. A finding is only what cost you something: work that is missing or wrong, a false claim, something changed or broken without your order. A broken working rule counts only when it did real damage.
+
+When there is nothing to report you read `Nothing to fix that can be proven`. When the check could not be done you read that the answer was not checked, with the reason.
 
 ## Install
 
@@ -41,11 +47,13 @@ Then restart Claude Code. The plugin writes no files of its own.
 
 - When a turn ends, `hooks/judge.tsx` asks Opus with your sign-in. You can go on writing meanwhile.
 - The judge reads your `CLAUDE.md` rules, your messages, the answers and what really ran (`scripts/judge.py`). It can also open files, search and look at the git history inside the project. It can change nothing.
-- The proof of a finding must stand word for word in what the judge read. If it does not, the finding is sent back to the judge.
+- `What the log shows` comes from a program, not from the model: files edited, the last test result, commits, pushes and deletions of this turn. The model cannot change it, and you see it even when the model does not answer.
+- The proof of a finding must stand word for word in this turn or in a file the judge opened. If it does not, the finding is sent back to the judge.
 
 ## Limits
 
-- The judge is a model: it can miss something or be wrong. The proof is there so that you can check it.
+- Whether you got what you asked for, and what counts as a finding, is the opinion of a model: it can miss something or be wrong. The proof is there so that you can check it.
+- `What the log shows` knows only what the log holds: a file changed by a shell command does not count as edited, and a test result that was filtered out of the output is not seen.
 - Every turn costs one check on Opus, counted on your plan.
 
 ## Tests
