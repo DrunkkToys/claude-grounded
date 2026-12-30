@@ -1,15 +1,41 @@
 #!/usr/bin/env python3
-"""Writes the last working session of this project as one readable file and prints its path.
+"""Requirements judge: it reads the session and talks only to the user.
 
-judge.py [session id]    without an id: the newest session that is not itself a judge's
+stop (Stop): writes what the judge reads, waits for its report and shows it to the user.
+report (PreToolUse): takes the report from the judge's own command. The judge is the agent hook in hooks.json.
 """
-import json, os, re, sys, tempfile
+import json, os, re, sys, time
 from pathlib import Path
 
-SIZE = 40000  # characters of the newest part, kept whole; with the user's older messages the file still fits in one read
+PROJECT = Path(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+FOLDER = PROJECT / ".claude" / "requirements-judge"
+WAIT = float(os.environ.get("JUDGE_WAIT", "160"))  # seconds; the judge itself has 150 (hooks.json)
 NOT_THE_USER = ("<system-reminder", "<command-", "<local-command", "<task-notification", "<agent-message",
                 "<side-sessions-event", "<ci-monitor-event", "Caveat:", "[Request interrupted")
 
+
+def is_on():
+    """Open sessions keep the hooks they started with, so the settings are asked every time."""
+    user = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    for f in (PROJECT / ".claude/settings.local.json", PROJECT / ".claude/settings.json", user / "settings.json"):
+        try:
+            plugins = json.loads(f.read_text()).get("enabledPlugins") or {}
+        except (OSError, ValueError):
+            continue
+        for name, on in plugins.items():
+            if name.startswith("requirements-judge@"):
+                return bool(on)
+    return False
+
+
+def put(name, text):
+    """In one step: whoever waits for the file never reads half of it."""
+    half = FOLDER / f"{name}.half"
+    half.write_text(text)
+    half.replace(FOLDER / name)
+
+
+# ---- what the judge reads
 
 def load(path):
     """The rows of the conversation; the app keeps its own records in the same file."""
@@ -19,7 +45,7 @@ def load(path):
             row = json.loads(line)
         except ValueError:  # the app is still writing this line
             continue
-        if row.get("type") in ("user", "assistant", "attachment"):
+        if row["type"] in ("user", "assistant", "attachment"):
             rows.append(row)
     return rows
 
@@ -30,7 +56,7 @@ def blocks(row):
 
 
 def plain(blocks):
-    return "\n".join(b["text"] for b in blocks if b.get("type") == "text").strip()
+    return "\n".join(b["text"] for b in blocks if b.get("type") == "text")
 
 
 def cut(text, cap):
@@ -42,9 +68,10 @@ def cut(text, cap):
 def user_text(row):
     """What the user wrote, or "" for a row of the app, a tool or an agent."""
     sent = row.get("attachment") or {}
-    if sent.get("type") == "queued_command":  # written while Claude was working
-        text = sent["prompt"] if isinstance(sent["prompt"], str) else plain(sent["prompt"])
-    elif row["type"] == "user" and not row.get("isMeta") and not row.get("isCompactSummary"):
+    if sent.get("type") == "queued_command":  # written while the model was working
+        text = sent["prompt"]
+        text = text if isinstance(text, str) else plain(text)
+    elif row.get("type") == "user" and not row.get("isMeta") and not row.get("isCompactSummary"):
         text = plain(blocks(row))
     else:
         return ""
@@ -52,58 +79,84 @@ def user_text(row):
     return "" if text.startswith(NOT_THE_USER) else text
 
 
-def events(rows, who=""):
-    """[(time, text)]: what the user wrote, what Claude said, and every tool call with its result."""
+def calls(rows, who=""):
+    """Every tool call with its real result: [(time, text)]."""
     asked, out = {}, []
     for row in rows:
-        time = row.get("timestamp", "")
-        if not who and user_text(row):
-            out.append((time, f"USER {cut(user_text(row), 6000)}"))
-        if not who and row["type"] == "assistant" and plain(blocks(row)):
-            out.append((time, f"SAID {plain(blocks(row))}"))
         for b in blocks(row):
             if b.get("type") == "tool_use":
-                asked[b["id"]] = f"DID {who}{b['name']} {cut(json.dumps(b['input'], ensure_ascii=False), 600)}"
+                asked[b["id"]] = f"{who}{b['name']} {cut(json.dumps(b['input'], ensure_ascii=False), 3000)}"
             elif b.get("type") == "tool_result" and b["tool_use_id"] in asked:
                 said = b.get("content") or ""
                 said = said if isinstance(said, str) else plain(said)
                 failed = " (FAILED)" if b.get("is_error") else ""
-                out.append((time, f"{asked.pop(b['tool_use_id'])}\nRESULT{failed}: {cut(said, 600)}"))
+                out.append((row["timestamp"], f"{asked.pop(b['tool_use_id'])}\nRESULT{failed}: {cut(said, 4000)}"))
     return out
 
 
-def is_a_judges(path):
-    """Whether the session began with this plugin's command."""
-    first = next((plain(blocks(r)) for r in load(path) if r["type"] == "user" and not r.get("isMeta")), "")
-    return bool(re.search(r"<command-name>/(requirements-judge:)?judge</command-name>", first))
+def digest(transcript, answer):
+    rows = load(transcript)
+    messages, turn = [], 0
+    for i, row in enumerate(rows):
+        text = user_text(row)
+        if text:
+            messages.append(text)
+        if text and row["type"] == "user" and not text.startswith("<bash-input>"):
+            turn = i  # where the work on the last message starts
+    now = calls(rows[turn:])
+    for f in (transcript.with_suffix("") / "subagents").glob("*.jsonl"):
+        now += [c for c in calls(load(f), f"SUBAGENT {f.stem}: ") if c[0] >= rows[turn]["timestamp"]]
+    return "\n\n".join([
+        "# THE USER'S MESSAGES, oldest first (<bash-input> = a command the user ran)",
+        *(f"- {cut(m, 1000)}" for m in messages[-25:-1]), *(f"- {cut(m, 6000)}" for m in messages[-1:]),
+        "# THE ANSWER TO JUDGE", answer,
+        "# WHAT RAN IN EARLIER TURNS (shortened)", *(cut(text, 300) for _, text in calls(rows[:turn])[-40:]),
+        "# WHAT RAN IN THIS TURN", cut("\n\n".join(text for _, text in sorted(now)), 30000)])
 
 
-def find(wanted):
-    home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
-    folder = home / "projects" / re.sub(r"[^A-Za-z0-9]", "-", os.getcwd())
-    newest = sorted(folder.glob(f"{wanted}*.jsonl"), key=lambda f: f.stat().st_mtime, reverse=True)
-    return next((f for f in newest if wanted or not is_a_judges(f)), None)
+# ---- the report
+
+def shown(report):
+    """The report as the user reads it, and whether it has findings."""
+    try:
+        found = [(f["kind"], f["what"], f["proof"], f["prompt"].strip()) for f in json.loads(report)]
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return "JUDGE: the report is not in the agreed form. This is what it says:\n\n" + report, True
+    if not found:
+        return "JUDGE: nothing found.", False
+    parts = [f"JUDGE: {len(found)} found. Only you see this. Copy a prompt to use it, or ignore it."]
+    for n, (kind, what, proof, prompt) in enumerate(found, 1):
+        indented = prompt.replace("\n", "\n    ")
+        parts.append(f"{n}. {kind}: {what}\nProof: {proof}\nPrompt to fix it:\n\n    {indented}")
+    return "\n\n".join(parts), True
 
 
-def main(wanted=""):
-    log = find(wanted)
-    if not log:
-        return f"No session {wanted} of {os.getcwd()} found.".replace("  ", " ")
-    happened = events(load(log))
-    for agent in (log.with_suffix("") / "subagents").glob("*.jsonl"):
-        happened += events(load(agent), "(subagent) ")
-    happened.sort()
-    size, start = 0, len(happened)
-    while start and size + len(happened[start - 1][1]) < SIZE:
-        start -= 1
-        size += len(happened[start][1])
-    orders = [(time, cut(text, 400)) for time, text in happened[:start] if text.startswith("USER")][-30:]
-    if start:
-        orders.append(("", f"[of the {start} entries up to here only the user's messages are shown; the rest is only in the full log]"))
-    out = Path(tempfile.gettempdir()) / f"judge-{log.stem}.md"
-    out.write_text("\n\n".join([f"The full log: {log}", *(f"{time[:19]} {text}".strip() for time, text in orders + happened[start:])]) + "\n")
-    return str(out)
+def on_stop(inp):
+    if not is_on():
+        return
+    FOLDER.mkdir(parents=True, exist_ok=True)
+    put(".gitignore", "*\n")
+    reads, says = FOLDER / f"{inp['session_id']}.md", FOLDER / f"{inp['session_id']}.report"
+    says.unlink(missing_ok=True)
+    put(reads.name, digest(Path(inp["transcript_path"]), inp.get("last_assistant_message") or ""))
+    until = time.time() + WAIT
+    while not says.exists() and time.time() < until:
+        time.sleep(0.2)
+    text, found = shown(says.read_text()) if says.exists() else ("JUDGE: it did not answer this time.", False)
+    reads.unlink()
+    says.unlink(missing_ok=True)
+    put("report.md", text + "\n")
+    out = {"systemMessage": text}
+    if found:  # wins over a refusal by the judge: it can never start another round
+        out.update({"continue": False, "stopReason": f"The judge has a report for the user: {FOLDER / 'report.md'}"})
+    print(json.dumps(out))
+
+
+def on_report(inp):
+    report = re.search(r"<<'JUDGE_REPORT'\n(.*?)\nJUDGE_REPORT", inp["tool_input"].get("command", ""), re.S)
+    if report and inp.get("agent_id", "").startswith("hook-agent"):
+        put(f"{inp['session_id']}.report", report.group(1))
 
 
 if __name__ == "__main__":
-    print(main(*sys.argv[1:2]))
+    {"stop": on_stop, "report": on_report}[sys.argv[1]](json.load(sys.stdin))

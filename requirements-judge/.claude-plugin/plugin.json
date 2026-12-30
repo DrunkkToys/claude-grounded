@@ -1,11 +1,12 @@
 {
   "name": "requirements-judge",
   "version": "0.8.0",
-  "description": "One command, /judge: an independent judge reads your last session and tells you each lie, sabotage and deviation, with its proof and its own prompt to fix it.",
+  "description": "After each answer an independent judge tells you, and only you, about lies, sabotage and deviations, each with its proof and its own prompt to fix it.",
   "keywords": [
     "judge",
     "requirements",
     "verification",
+    "stop-hook",
     "honesty",
     "rules"
   ],
