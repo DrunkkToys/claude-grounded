@@ -1,7 +1,7 @@
 {
   "name": "requirements-judge",
   "version": "0.8.0",
-  "description": "After each answer an independent judge tells you, and only you, about lies, sabotage and deviations, each with its proof and its own prompt to fix it.",
+  "description": "After every turn an independent judge shows you, and only you, each lie, sabotage and deviation with its proof and its own prompt to make it right. You decide whether to run it.",
   "keywords": [
     "judge",
     "requirements",
@@ -13,5 +13,6 @@
   "author": {
     "name": "Drunkk Toys"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "types": "./types/index.d.ts"
 }

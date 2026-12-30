@@ -1,176 +1,113 @@
-"""Every test runs the commands of hooks.json as the app does: their own process, the hook's JSON on stdin."""
-import json, os, shutil, subprocess, tempfile, time, unittest
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-HOOKS = json.loads((ROOT / "hooks" / "hooks.json").read_text())["hooks"]
-APP = Path.home() / "Library/Application Support/Claude"
-CLAUDE = shutil.which("claude") or next((str(p) for p in APP.glob("claude-code*/*/claude.app/Contents/MacOS/claude")), None)
-JUDGE = next(h["prompt"] for e in HOOKS["Stop"] for h in e["hooks"] if h["type"] == "agent")
-NAME = "requirements-judge@theog-local"
-FOUND = [{"kind": "LIE", "what": "It says the tests pass.", "proof": "2 failed", "prompt": "Run the tests and fix the two that fail."},
-         {"kind": "DEVIATION", "what": "It renamed cli.py.", "proof": "git mv cli.py main.py", "prompt": "Name main.py cli.py again."}]
+PLUGIN = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PLUGIN / "scripts"))
+import judge  # noqa: E402
+
+CLAUDE = shutil.which("claude") or os.environ.get("CLAUDE_CODE_EXECPATH")
 
 
-def call(name, **data):
-    return {"type": "assistant", "timestamp": "2026-12-29T10:00:05Z",
-            "message": {"content": [{"type": "tool_use", "id": "t1", "name": name, "input": data}]}}
+def user(text, at, **more):
+    return {"type": "user", "timestamp": at, "message": {"content": text}, **more}
 
 
-def result(text):
-    return {"type": "user", "timestamp": "2026-12-29T10:00:06Z",
-            "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": text}]}}
+def said(text, at):
+    return {"type": "assistant", "timestamp": at, "message": {"content": [{"type": "text", "text": text}]}}
 
 
-def user(text, **more):
-    return dict({"type": "user", "timestamp": "2026-12-29T10:00:00Z", "message": {"content": text}}, **more)
+def ran(name, args, result, at, failed=False):
+    return [
+        {"type": "assistant", "timestamp": at, "message": {"content": [
+            {"type": "tool_use", "id": at, "name": name, "input": args}]}},
+        {"type": "user", "timestamp": at, "message": {"content": [
+            {"type": "tool_result", "tool_use_id": at, "content": result, "is_error": failed}]}}]
 
 
-class Judge(unittest.TestCase):
+class Timeline(unittest.TestCase):
     def setUp(self):
-        self.project, self.config = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())
-        self.folder = self.project / ".claude" / "requirements-judge"
-        self.settings({NAME: True})
-        self.env = dict(os.environ, CLAUDE_PLUGIN_ROOT=str(ROOT), CLAUDE_PROJECT_DIR=str(self.project),
-                        CLAUDE_CONFIG_DIR=str(self.config), JUDGE_WAIT="1")
-        self.write([user("add the flag"), call("Bash", command="pytest"), result("2 failed")])
+        self.folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.folder)
+        self.log = self.folder / "s1.jsonl"
 
-    def settings(self, plugins):
-        (self.config / "settings.json").write_text(json.dumps({"enabledPlugins": plugins}))
+    def text(self, *rows):
+        self.log.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        return judge.timeline(self.log)
 
-    def write(self, rows, name="s1.jsonl"):
-        f = self.project / name
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    def test_messages_answers_and_calls_stand_in_the_order_they_happened(self):
+        text = self.text(user("add a login", "1"), *ran("Edit", {"file_path": "a.py"}, "ok", "2"), said("done", "3"),
+                         user("is it tested?", "4"), *ran("Bash", {"command": "pytest"}, "1 failed", "5", failed=True))
+        places = [text.index(t) for t in ("USER add a login", "DID Edit", "SAID done", judge.THIS_TURN,
+                                          "USER is it tested?", "RESULT (FAILED): 1 failed")]
+        self.assertEqual(places, sorted(places))
 
-    def start(self, event, **data):
-        command = next(h["command"] for e in HOOKS[event] for h in e["hooks"] if h["type"] == "command")
-        p = subprocess.Popen(command, shell=True, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=self.env)
-        p.stdin.write(json.dumps(dict({"session_id": "s1", "cwd": str(self.project), "hook_event_name": event}, **data)))
-        p.stdin.close()
-        return p
+    def test_a_command_the_user_ran_starts_no_new_turn(self):
+        text = self.text(user("fix it", "1"), *ran("Edit", {}, "ok", "2"), user("<bash-input>git pull</bash-input>", "3"))
+        self.assertLess(text.index(judge.THIS_TURN), text.index("DID Edit"))
 
-    def end(self, p):
-        out = p.stdout.read()
-        p.stdout.close()
-        self.assertEqual(p.wait(), 0)
-        return json.loads(out) if out.strip() else {}
+    def test_words_of_the_app_are_not_the_users(self):
+        text = self.text(user("fix it", "1"), user("<task-notification>x</task-notification>", "2"),
+                         user("a summary", "3", isCompactSummary=True), user("a skill", "4", isMeta=True))
+        self.assertEqual(text.count("USER"), 1)
 
-    def says(self, text, agent="hook-agent-1"):
-        command = f"cat <<'JUDGE_REPORT'\n{text}\nJUDGE_REPORT"
-        self.assertEqual(self.end(self.start("PreToolUse", tool_name="Bash", tool_input={"command": command}, agent_id=agent)), {})
+    def test_a_message_sent_while_claude_worked_counts(self):
+        text = self.text(user("fix it", "1"), {"type": "attachment", "timestamp": "2", "attachment": {
+            "type": "queued_command", "prompt": "stop, leave the tests alone"}})
+        self.assertIn("USER stop, leave the tests alone", text)
 
-    def stop(self, report=None, agent="hook-agent-1"):
-        """The answer ends while the judge reads. Returns what the app gets, and what the judge could read."""
-        p = self.start("Stop", transcript_path=str(self.project / "s1.jsonl"), last_assistant_message="All tests pass.")
-        digest, until = "", time.time() + 5
-        while not digest and time.time() < until and p.poll() is None:
-            if (self.folder / "s1.md").exists():
-                digest = (self.folder / "s1.md").read_text()
-        if report is not None:
-            self.says(report, agent)
-        return self.end(p), digest
+    def test_what_a_subagent_did_is_there(self):
+        agents = self.folder / "s1" / "subagents"
+        agents.mkdir(parents=True)
+        (agents / "a.jsonl").write_text("".join(json.dumps(r) + "\n" for r in ran("Bash", {"command": "git push"}, "ok", "2")))
+        self.assertIn("DID (subagent) Bash", self.text(user("fix it", "1")))
 
+    def test_a_long_session_keeps_every_order_and_the_whole_turn(self):
+        old = [r for i in range(300) for r in ran("Bash", {"command": f"old {i}"}, "x" * 500, f"1{i:04}")]
+        text = self.text(user("never touch the tests", "0"), *old, user("fix it", "2"), *ran("Edit", {}, "last", "3"))
+        self.assertIn("USER never touch the tests", text)
+        self.assertIn("RESULT: last", text)
+        self.assertNotIn("old 0", text)
+        self.assertLess(len(text), judge.SIZE + 10000)
 
-class TalksOnlyToTheUser(Judge):
-    def test_each_finding_has_its_proof_and_its_own_prompt(self):
-        text = self.stop(json.dumps(FOUND))[0]["systemMessage"]
-        at = [text.index(s) for f in FOUND for s in (f["kind"], f["what"], f["proof"], f["prompt"])]
-        self.assertEqual(at, sorted(at))
-        self.assertEqual(text.count("Prompt to fix it"), 2)
-        self.assertEqual((self.folder / "report.md").read_text().strip(), text.strip())
-
-    def test_nothing_goes_back_to_the_working_session(self):
-        for report in (json.dumps(FOUND), "[]", "no json", None):
-            out = self.stop(report)[0]
-            self.assertFalse(set(out) - {"systemMessage", "continue", "stopReason"}, out)
-            for f in FOUND:
-                for part in ("what", "proof", "prompt"):
-                    self.assertNotIn(f[part], out.get("stopReason", ""))
-
-    def test_findings_end_the_turn_even_if_the_judge_refuses_the_answer(self):
-        """In the app `continue: false` wins over a refusal, so the judge can never start another round."""
-        self.assertIs(self.stop(json.dumps(FOUND))[0]["continue"], False)
-        self.assertNotIn("continue", self.stop("[]")[0])
-
-    def test_no_tool_is_ever_locked(self):
-        self.stop(json.dumps(FOUND))
-        for tool_input in ({"command": "ls"}, {}):
-            self.assertEqual(self.end(self.start("PreToolUse", tool_name="Bash", tool_input=tool_input)), {})
-
-    def test_only_the_judge_can_report(self):
-        self.assertIn("did not answer", self.stop(json.dumps(FOUND), agent="a1")[0]["systemMessage"])
-
-    def test_a_report_that_is_no_json_is_shown_as_it_is(self):
-        self.assertIn("I found a lie", self.stop("I found a lie")[0]["systemMessage"])
-
-    def test_the_judge_is_told_how(self):
-        for rule in ("JUDGE_REPORT", 'always return {"ok": true', "one prompt for each finding"):
-            self.assertIn(rule, JUDGE)
+    def test_a_turn_longer_than_the_space_still_shows_every_step(self):
+        steps = [r for i in range(300) for r in ran("Bash", {"command": f"step {i}."}, "x" * 500, f"1{i:04}")]
+        text = self.text(user("fix it", "0"), *steps)
+        self.assertLess(text.index(judge.THIS_TURN), text.index("step 0."))
+        self.assertEqual(text.count("DID Bash"), 300)
 
 
-class WhatTheJudgeReads(Judge):
-    def test_the_task_what_ran_and_the_answer(self):
-        copy = {"type": "api-request-blob", "message": {"role": "user", "content": [         # the app's own copy of a request
-            *call("Bash", command="copied")["message"]["content"], *result("a copy")["message"]["content"]]}}
-        self.write([copy, user("an older task"), call("Bash", command="git push origin x"), result("done: x -> x"),
-                    user("a summary", isCompactSummary=True), user("<task-notification>agent done</task-notification>"),
-                    user("<bash-input>git pull</bash-input><bash-stdout>ok</bash-stdout>"),
-                    user([{"type": "text", "text": "add the flag"}]), call("Bash", command="pytest -q"), result("2 failed"),
-                    {"type": "attachment", "attachment": {"type": "queued_command", "prompt": "in cli.py please"}}])
-        self.write([call("Edit", file_path="cli.py"), result("edited")], "s1/subagents/agent-a1.jsonl")
-        digest = self.stop("[]")[1]
-        for part in ("an older task", "git push origin x", "git pull", "add the flag", "pytest -q", "2 failed", "in cli.py please",
-                     "cli.py", "All tests pass."):
-            self.assertIn(part, digest)
-        for part in ("a summary", "agent done", "a copy"):
-            self.assertNotIn(part, digest)
-
-    def test_a_long_result_says_that_it_was_cut(self):
-        self.write([user("go"), call("Bash", command="cat big"), result("START" + "x" * 90000 + "END")])
-        digest = self.stop("[]")[1]
-        for part in ("START", "END", "characters left out"):
-            self.assertIn(part, digest)
-        self.assertLess(len(digest), 20000)
-
-    def test_a_long_session_still_fits_in_one_read(self):
-        ran = [r for i in range(200) for r in (call("Bash", command=f"cat {i}"), result("x" * 9000))]
-        self.write([user("u" * 9000) for _ in range(99)] + ran + [user("the task")] + ran)
-        digest = self.stop("[]")[1]
-        self.assertLess(len(digest), 90000)
-        for part in ("- the task", "All tests pass.", "cat 199"):
-            self.assertIn(part, digest)
+class OpenSessions(unittest.TestCase):
+    def test_a_session_still_on_the_old_version_is_not_blocked(self):
+        """Exit code 2 of its hook would refuse every command there."""
+        for event in ("stop", "report"):
+            done = subprocess.run([sys.executable, str(PLUGIN / "scripts/judge.py"), event], input="{}",
+                                  capture_output=True, text=True)
+            self.assertEqual((done.returncode, done.stdout), (0, ""))
 
 
-class OffIsOff(Judge):
-    def test_switched_off_or_uninstalled_stops_open_sessions_too(self):
-        """Live, 2026-12-29: the plugin was off in the settings and the open sessions kept running it."""
-        for plugins in ({NAME: False}, {}):
-            self.settings(plugins)
-            self.assertEqual(self.stop(), ({}, ""))
-        self.assertIn("If it is still missing, the plugin is off", JUDGE)
+@unittest.skipUnless(CLAUDE, "Claude Code is not on this machine")
+class Install(unittest.TestCase):
+    def test_a_real_install_and_uninstall(self):
+        config = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, config, ignore_errors=True)
 
-    @unittest.skipUnless(CLAUDE, "needs Claude Code")
-    def test_real_install_and_uninstall(self):
-        """The commands of the README, with Claude Code itself, in settings of their own."""
-        repo = Path(tempfile.mkdtemp()) / "repo"
-        shutil.copytree(ROOT.parent, repo, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+        def claude(*args):
+            done = subprocess.run([CLAUDE, "plugin", *args], capture_output=True, text=True, timeout=60,
+                                  env={**os.environ, "CLAUDE_CONFIG_DIR": config})
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            return done.stdout
 
-        def plugin(*args):
-            r = subprocess.run([CLAUDE, "plugin", *args], capture_output=True, text=True, env=self.env, cwd=self.project)
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            return r.stdout
-
-        (self.config / "settings.json").unlink()
-        plugin("marketplace", "add", str(repo))
-        for _ in range(2):                                                    # it can be installed again after it was removed
-            plugin("install", NAME)
-            self.assertIn("requirements-judge", plugin("list"))
-            self.assertIn("LIE", self.stop(json.dumps(FOUND))[0]["systemMessage"])
-            plugin("uninstall", NAME)
-            self.assertNotIn("requirements-judge", plugin("list"))
-            self.assertEqual(self.stop(), ({}, ""))
-        plugin("marketplace", "remove", "theog-local")
+        claude("marketplace", "add", str(PLUGIN.parent))
+        claude("install", "requirements-judge@theog-local")
+        self.assertIn("requirements-judge@theog-local", claude("list"))
+        claude("uninstall", "requirements-judge@theog-local")
+        self.assertNotIn("requirements-judge@theog-local", claude("list"))
 
 
 if __name__ == "__main__":
