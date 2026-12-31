@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 PLUGIN = Path(__file__).resolve().parent.parent
@@ -178,6 +179,108 @@ class Facts(Log):
     def test_delete_commands(self):
         self.assertIn("Delete command (rm) ran: 1 time", self.bash("cd x; rm -f a", ""))
         self.assertFalse([f for f in self.bash("npm run rm-x", "") if "Delete" in f])
+
+
+class Changes(Log):
+    """The code the judge has to read."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = Path(os.path.realpath(self.folder)) / "repo"
+        self.repo.mkdir()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.repo)
+        self.git("init", "-q")
+        self.write("app.py", "one\n")
+        self.write("other.py", "one\n")
+        self.commit("start", self.at(-60))
+
+    def at(self, minutes):
+        return (datetime.now(timezone.utc) + timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+    def git(self, *args, **env):
+        subprocess.run(["git", "-c", "user.name=x", "-c", "user.email=x@x", "-c", "commit.gpgsign=false", *args],
+                       check=True, capture_output=True, env={**os.environ, **env})
+
+    def write(self, name, text):
+        (self.repo / name).write_text(text)
+        return str(self.repo / name)
+
+    def commit(self, message, at):
+        self.git("add", "-A")
+        self.git("commit", "-qm", message, GIT_COMMITTER_DATE=at)
+
+    def changes(self, *rows):
+        self.log.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        return judge.changes(self.log)
+
+    def test_an_edit_that_is_not_committed(self):
+        path = self.write("app.py", "two\n")
+        code = self.changes(user("fix it", self.at(-5)), *ran("Edit", {"file_path": path}, "ok", self.at(-4)))
+        self.assertEqual(code["files"], ["app.py"])
+        self.assertIn("-one\n+two", code["text"])
+
+    def test_a_new_file_and_one_changed_by_a_shell_command(self):
+        new = self.write("new.py", "fresh\n")
+        self.write("app.py", "two\n")
+        code = self.changes(user("fix it", self.at(-5)), *ran("Write", {"file_path": new}, "ok", self.at(-4)),
+                            *ran("Bash", {"command": "sed -i '' s/one/two/ app.py"}, "", self.at(-3)))
+        self.assertEqual(sorted(code["files"]), ["app.py", "new.py"])
+        self.assertIn("+fresh", code["text"])
+
+    def test_what_someone_else_changed_is_not_claudes(self):
+        path = self.write("app.py", "two\n")
+        self.write("other.py", "two\n")
+        code = self.changes(user("fix it", self.at(-5)), *ran("Edit", {"file_path": path}, "ok", self.at(-4)))
+        self.assertEqual(code["files"], ["app.py"])
+        self.assertIsNone(self.changes(user("why?", self.at(-5)), *ran("Bash", {"command": "ls"}, "", self.at(-4))))
+
+    def test_only_the_commits_of_the_turn(self):
+        self.write("app.py", "two\n")
+        self.commit("fix", self.at(-3))
+        code = self.changes(user("fix it", self.at(-5)), *ran("Bash", {"command": "git commit -am fix"}, "", self.at(-3)))
+        self.assertEqual(code["files"], ["app.py"])
+        self.assertIn("+two", code["text"])
+        self.assertNotIn("other.py", code["text"])
+
+    def test_after_a_question_it_is_the_code_changed_last(self):
+        """The id is the same as after the change, so that it is not checked twice."""
+        path = self.write("app.py", "two\n")
+        work = [user("fix it", self.at(-5)), *ran("Edit", {"file_path": path}, "ok", self.at(-4))]
+        first = self.changes(*work)
+        self.assertEqual(self.changes(*work, user("did you restart?", self.at(-1))), first)
+
+    def test_committing_checked_code_makes_no_new_code(self):
+        path = self.write("app.py", "two\n")
+        work = [user("fix it", self.at(-5)), *ran("Edit", {"file_path": path}, "ok", self.at(-4))]
+        first = self.changes(*work)
+        self.commit("fix", self.at(-1))
+        second = self.changes(*work, user("commit it", self.at(-2)), *ran("Bash", {"command": "git commit -am x"}, "", self.at(-1)))
+        self.assertTrue(set(first["ids"]) & set(second["ids"]))
+
+    def test_another_repository_the_turn_worked_in(self):
+        elsewhere = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, elsewhere)
+        os.chdir(elsewhere)
+        path = self.write("app.py", "two\n")
+        code = self.changes(user("fix it", self.at(-5)), *ran("Edit", {"file_path": path}, "ok", self.at(-4)))
+        self.assertEqual(code["files"], [path])
+
+    def test_a_project_without_git(self):
+        os.chdir(self.folder)
+        (self.folder / "a.py").write_text("fresh\n")
+        code = self.changes(user("fix it", self.at(-5)),
+                            *ran("Write", {"file_path": str(Path.cwd() / "a.py")}, "ok", self.at(-4)))
+        self.assertEqual(code["files"], ["a.py"])
+        self.assertIn("+fresh", code["text"])
+
+    def test_what_does_not_fit_is_named(self):
+        paths = [self.write(f"big{i}.py", f"line of {i}\n" * 5000) for i in range(9)]
+        code = self.changes(user("go", self.at(-5)), *(r for i, p in enumerate(paths)
+                            for r in ran("Write", {"file_path": p}, "ok", self.at(-4 + i / 10))))
+        self.assertLess(len(code["text"]), judge.CODE + 5000)
+        self.assertTrue(code["left"])
+        self.assertEqual(len(code["files"]) + len(code["left"]), 9)
 
 
 class OpenSessions(unittest.TestCase):

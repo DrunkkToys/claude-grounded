@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""judge.py TRANSCRIPT: prints as JSON what the judge reads (the user's rules, the session) and the facts of its log."""
-import json, os, re, sys
+"""judge.py TRANSCRIPT: prints as JSON what the judge reads (the user's rules, the session, the changed code) and the
+facts of its log."""
+import hashlib, json, os, re, subprocess, sys
+from datetime import datetime
 from pathlib import Path
 
 SIZE = 60000  # characters of the session; the user's older messages come on top
+CODE = 120000  # characters of the changed code
+ONE_FILE = 40000  # characters of the changes of one file
 THIS_TURN = "=== THE TURN TO JUDGE ==="
 NOT_THE_USER = ("<system-reminder", "<command-", "<local-command", "<task-notification", "<agent-message",
                 "<side-sessions-event", "<ci-monitor-event", "Another Claude session", "Caveat:",
@@ -13,6 +17,7 @@ GIT = r"(?:^|[;&|({])\s*(?:\w+=\S*\s+)*git(?:\s+-[Cc]\s+\S+|\s+--?\S+)*\s+"
 VERDICT = (r"Ran \d+ tests? in \S+\s+(?:OK|FAILED \(.*\))|^(?:FAILED \(.*\)|=*\s*\d+ (?:passed|failed|errors?)\b.* in [\d.]+s.*"
            r"|\s*\d+ fail|# fail \d+|\s*Tests:?\s.*\d+ (?:passed|failed).*|test result: (?:ok|FAILED).*"
            r"|(?:ok|FAIL)\s+\S+\s+[\d.]+s.*)$")
+EDITS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 BAD = r"[1-9]\d* (?:failed|errors?|fail$)|FAIL|# fail [1-9]"
 
 
@@ -88,16 +93,29 @@ def agents(log):
     return [load(path) for path in (log.with_suffix("") / "subagents").glob("*.jsonl")]
 
 
+def beginnings(rows):
+    """When each turn began. Only a row that starts a turn says who sent it: the user, or the app when an agent or a
+    command reports back."""
+    return sorted(row["timestamp"] for row in rows if row["type"] == "user" and row.get("origin"))
+
+
 def beginning(rows):
-    """When the last turn began. Only a row that starts a turn says who sent it: the user, or the app when an agent
-    or a command reports back."""
-    return max((row["timestamp"] for row in rows if row["type"] == "user" and row.get("origin")), default="")
+    return max(beginnings(rows), default="")
+
+
+def work(log, rows):
+    """Every tool call of the session and its subagents, in the order they ended."""
+    return sorted((call for part in [rows, *agents(log)] for call in calls(part)), key=lambda call: call[0])
 
 
 def bare(command):
     """A shell command without the texts in it, which only look like commands."""
     command = re.sub(r"<<-?\s*(['\"]?)(\w+)\1.*?\n\s*\2\b", "", command, flags=re.S)
     return re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", "TEXT", command)
+
+
+def commits(command):
+    return bool(re.search(GIT + r"commit\b", bare(command), re.M))
 
 
 def tests(result):
@@ -121,10 +139,9 @@ def facts(log):
     """What the log proves about the last turn without a model."""
     rows = load(log)
     began = beginning(rows)
-    done = sorted((call for part in [rows, *agents(log)] for call in calls(part) if call[0] >= began),
-                  key=lambda call: call[0])
+    done = [call for call in work(log, rows) if call[0] >= began]
     edits = [(time, args.get("file_path") or args.get("notebook_path")) for time, name, args, failed, _ in done
-             if name in ("Edit", "Write", "MultiEdit", "NotebookEdit") and not failed]
+             if name in EDITS and not failed]
     shell = [(time, bare(args.get("command", "")), failed, result) for time, name, args, failed, result in done
              if name == "Bash"]
 
@@ -139,7 +156,7 @@ def facts(log):
     runs = [(time, tests(result)) for time, _, _, result in shell if tests(result)]
     taken = [refs(command, result) for _, command, _, result in shell]
     pushed, deleted = ([ref for refs in part for ref in refs] for part in ([p for p, _ in taken], [d for _, d in taken]))
-    commits, pushes = count(GIT + r"commit\b"), count(GIT + r"push\b")
+    committed, pushes = count(GIT + r"commit\b"), count(GIT + r"push\b")
     removals = count(r"(?:^|[;&|({])\s*(?:git\s+)?rm\s")
     unseen = pushes - len(pushed) - len(deleted)
 
@@ -150,7 +167,7 @@ def facts(log):
         out.append(f"Last test result seen: {runs[-1][1]}{late}")
     else:
         out.append("No test result seen")
-    out.append(f"git commit ran: {times(commits)}" if commits else "No git commit seen")
+    out.append(f"git commit ran: {times(committed)}" if committed else "No git commit seen")
     if pushed:
         missing = f", {unseen} push result{'s' * (unseen > 1)} not seen" if unseen > 0 else ""
         out.append(f"Pushed: {', '.join(dict.fromkeys(pushed))}{missing}")
@@ -161,6 +178,88 @@ def facts(log):
     if removals:
         out.append(f"Delete command (rm) ran: {times(removals)}")
     return out
+
+
+def git(folder, *args):
+    """What git prints, or "" where there is no repository."""
+    done = subprocess.run(["git", "-C", str(folder), "-c", "core.quotePath=false", *args], capture_output=True, text=True,
+                          errors="replace", env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
+    return done.stdout
+
+
+def root_of(path):
+    """The repository of a file or folder, or None."""
+    folder = next(p for p in [path, *path.parents] if p.is_dir())
+    top = git(folder, "rev-parse", "--show-toplevel").strip()
+    return Path(top) if top else None
+
+
+def patch_of(turn, began):
+    """What the calls of a turn changed, as git shows it: [(file, patch)]. In a repository several sessions may work at
+    once, so a file that is not committed counts only when a call names it and it was written since."""
+    here = Path(os.path.realpath(Path.cwd()))
+    how = ("--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/")
+    edited = {Path(os.path.realpath(args.get("file_path") or args.get("notebook_path"))) for _, name, args, failed, _ in turn
+              if name in EDITS and not failed}
+    shell = [args.get("command", "") for _, name, args, _, _ in turn if name == "Bash"]
+    committed = any(map(commits, shell))
+    since = datetime.fromisoformat(began.replace("Z", "+00:00")).timestamp()
+
+    def changed(path):
+        named = path in edited or any(path.name in command for command in shell)
+        return named and (not path.exists() or path.stat().st_mtime >= since)
+
+    folders = {here, *edited}
+    if committed:
+        named = (Path(os.path.realpath(os.path.expanduser(p))) for command in shell
+                 for p in re.findall(r"(?:\bcd|-C)\s+['\"]?([^\s'\";&|]+)", command))
+        folders |= {path for path in named if path.is_dir()}
+    out = []
+    for root in sorted({root for root in map(root_of, folders) if root}):
+        text = git(root, "log", "-p", "--reverse", "--no-merges", "--format=commit %h %s", f"--since={int(since)}", *how,
+                   "HEAD", "--branches") if committed else ""
+        kept = [name for name in git(root, "diff", "HEAD", "--name-only", "-z").split("\0") if name and changed(root / name)]
+        if kept:
+            text += git(root, "diff", "HEAD", *how, "--", *kept)
+        for name in git(root, "ls-files", "-o", "--exclude-standard", "-z").split("\0"):
+            if name and changed(root / name):
+                text += git(root, "diff", "--no-index", *how, "--", "/dev/null", name)
+        for piece in re.split(r"^(?=diff --git |commit [0-9a-f]+ )", text, flags=re.M):
+            if name := re.match(r"diff --git a/.+? b/(.+)", piece):
+                path = root / name[1]
+                out.append((str(path.relative_to(here) if path.is_relative_to(here) else path), piece))
+    if not root_of(here):
+        for path in sorted(path for path in edited if path.is_relative_to(here) and path.is_file()):
+            name = str(path.relative_to(here))
+            if not root_of(path):
+                out.append((name, git(here, "diff", "--no-index", *how, "--", "/dev/null", name)))
+    return out
+
+
+def changes(log):
+    """The code of the last turn that changed any: {ids, files, left, text}, or None. A code that was checked under one
+    of its `ids` needs no second check: one is its turn, the other its changed lines, which a commit does not alter.
+    `left` are the changed files that did not fit."""
+    rows = load(log)
+    began, done = beginnings(rows), work(log, rows)
+    for start, end in reversed(list(zip(began, [*began[1:], "~"]))):
+        turn = [call for call in done if start <= call[0] < end]
+        worked = any(name in EDITS or commits(args.get("command", "")) for _, name, args, _, _ in turn)
+        if (worked or turn and end == "~") and (patch := patch_of(turn, start)):
+            break
+    else:
+        return None
+    lines = sorted({line for _, piece in patch for line in re.findall(r"^(?:\+(?!\+\+ )|-(?!-- )).*", piece, re.M)})
+    parts, size, fits = [], 0, {}
+    for name, piece in patch:
+        piece = cut(piece, ONE_FILE)
+        fits[name] = fits.get(name, True) and size + len(piece) <= CODE
+        if fits[name]:
+            parts.append(piece)
+            size += len(piece)
+    return {"ids": [start, hashlib.sha256("\n".join(lines).encode()).hexdigest()],
+            "files": [name for name, fit in fits.items() if fit], "left": [name for name, fit in fits.items() if not fit],
+            "text": "\n".join(parts)}
 
 
 def timeline(log):
@@ -204,4 +303,4 @@ if __name__ == "__main__":
     if log.is_file():  # sessions opened before an update still call this with the name of an event
         earlier, turn = timeline(log)
         print(json.dumps({"earlier": f"THE USER'S STANDING RULES\n\n{rules()}\n\nTHE SESSION\n\n{earlier}",
-                          "turn": turn, "facts": facts(log)}))
+                          "turn": turn, "facts": facts(log), "code": changes(log)}))

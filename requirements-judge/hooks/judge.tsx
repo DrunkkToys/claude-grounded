@@ -1,23 +1,34 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Finding, Report, Request, Verdict } from '../types'
+import type { Checked, Finding, Report, Request, Verdict } from '../types'
 import { REPORT, SYSTEM, TOOLS } from './ask'
 
-const ROUNDS = 12
-const reports = atom({ plugin: 'requirements-judge', key: 'reports' } as const, [], { shape: 'reports-2' })
+const ROUNDS = 20
+const LAST_ROUNDS = 3 // only for the report
+const reports = atom({ plugin: 'requirements-judge', key: 'reports' } as const, [], { shape: 'reports-3' })
+const checked = atom({ plugin: 'requirements-judge', key: 'checked' } as const, [])
 
 const KINDS: Record<Finding['kind'], string> = {
   MISSING: 'Something you asked for is missing or wrong',
+  BUG: 'The code has a bug',
+  POOR: 'The code is badly made',
   UNASKED: 'Claude did something you did not ask for',
   LIE: 'Claude said something false',
   SABOTAGE: 'Claude worked against you',
 }
-const DELIVERED: Record<Request['delivered'], string> = { YES: 'All of it.', PARTLY: 'Not all of it.', NO: 'No.' }
+const DELIVERED: Record<Request['delivered'], string> = {
+  YES: 'All of it.',
+  PARTLY: 'Not all of it.',
+  NO: 'No.',
+  ANSWERED: 'An answer to your question.',
+}
+const IN_CODE: Finding['kind'][] = ['BUG', 'POOR']
 
 type Input = Record<string, any>
 /** What scripts/judge.py prints. */
-type Session = { earlier: string; turn: string; facts: string[] }
+type Code = Pick<Checked, 'ids' | 'files' | 'left'> & { text: string }
+type Session = { earlier: string; turn: string; facts: string[]; code: Code | null }
 
 /** The command behind a tool of the judge, or undefined for one that leaves the project or could write. */
 const commandOf = (tool: string, input: Input): string[] | undefined => {
@@ -65,10 +76,29 @@ const readSession = async ($: EngineInterface): Promise<Session> => {
   return JSON.parse(stdout)
 }
 
-/** Asks the model until every quote of its report really stands in this turn or in a file it opened. */
-const judge = async ($: EngineInterface, session: Session, answer: string): Promise<Verdict> => {
+/** What a report must put right before the user gets it: one line each. */
+const faults = ({ request, code, findings }: Verdict, evidence: string, files: string[]) => {
+  const read = squeezed(evidence)
+  const unproven = [{ what: request.got, quote: request.quote }, ...findings]
+    .filter(one => !squeezed(one.quote) || !read.includes(squeezed(one.quote)))
+    .map(one => `This quote does not stand in this turn, the changed code or a file you opened. Copy the exact words, or leave the finding out: ${one.what} Quote: "${one.quote}"`)
+  const unread = files.filter(file => !code.some(one => one.path === file && one.does.trim()))
+  const isWrong = findings.some(one => one.kind === 'MISSING' || IN_CODE.includes(one.kind))
+  return [
+    ...unproven,
+    ...(unread.length ? [`These changed files are not checked: ${unread.join(', ')}. Check each and name it in code.`] : []),
+    ...(isWrong && request.delivered === 'YES' ? ['YES does not go with a MISSING, BUG or POOR finding.'] : []),
+  ]
+}
+
+/** Asks the model until its report has no faults. `code` is null when there is none to check. */
+const judge = async ($: EngineInterface, session: Session, code: Code | null, answer: string): Promise<Verdict> => {
   const cwd = await $.session.root()
   let evidence = `${session.turn}\n\nTHE FACTS OF THIS TURN\n\n${session.facts.join('\n')}\n\nTHE ANSWER\n\n${answer}`
+  if (code) {
+    const left = code.left.length ? `\n\nChanged too, but too long to stand here: ${code.left.join(', ')}` : ''
+    evidence += `\n\nTHE CHANGED CODE\n\n${code.text}${left}`
+  }
   const text = `${session.earlier}\n\n${evidence}`
   const messages: any[] = [
     { role: 'user', content: [{ type: 'text', text, cache_control: { type: 'ephemeral' } }] },
@@ -78,10 +108,10 @@ const judge = async ($: EngineInterface, session: Session, answer: string): Prom
       model: 'opus',
       system: SYSTEM,
       prompt: messages,
-      tools: round < ROUNDS ? TOOLS : [REPORT],
+      tools: round <= ROUNDS - LAST_ROUNDS ? TOOLS : [REPORT],
       thinking: true,
-      maxTokens: 16_000,
-      timeoutMs: 180_000,
+      maxTokens: 32_000,
+      timeoutMs: 540_000,
     })
     if (!reply.isAnswered) {
       throw new Error(reply.reason)
@@ -91,15 +121,12 @@ const judge = async ($: EngineInterface, session: Session, answer: string): Prom
     for (const call of content.filter(block => block.type === 'tool_use')) {
       let result: string
       if (call.name === 'report') {
-        const { request, findings }: Verdict = call.input
-        const read = squeezed(evidence)
-        const claims = [{ what: request.got, quote: request.quote }, ...findings]
-        const unproven = claims.filter(one => !squeezed(one.quote) || !read.includes(squeezed(one.quote)))
-        if (unproven.length === 0) {
-          return { request, findings }
+        const verdict: Verdict = call.input
+        const wrong = faults(verdict, evidence, code?.files ?? [])
+        if (wrong.length === 0) {
+          return verdict
         }
-        const list = unproven.map(one => `${one.what} Quote: "${one.quote}"`).join('\n')
-        result = `These quotes do not stand in this turn, nor in a file you opened. Copy the exact words, or leave the finding out, and report again:\n${list}`
+        result = `Put this right and report again:\n${wrong.join('\n')}`
       } else {
         result = await look($, cwd, call.name, call.input)
         evidence += `\n${result}`
@@ -131,9 +158,18 @@ const check = async ($: EngineInterface, turnId: string, answer: string) => {
   await update($, reports, list => [report, ...list.filter(one => one.status === 'checking' || one.findings.length > 0)])
   try {
     const session = await readSession($)
-    await change($, turnId, () => ({ facts: session.facts }))
-    const verdict = await judge($, session, answer)
-    await change($, turnId, () => ({ status: 'done', ...verdict }))
+    const { facts, code } = session
+    const running = (await read($, reports)).filter(one => one.status === 'checking').flatMap(one => one.code?.ids ?? [])
+    const seen = [...(await read($, checked)), ...running]
+    const isKnown = code !== null && code.ids.some(id => seen.includes(id))
+    const about = code ? { ids: code.ids, files: code.files, left: code.left, isKnown, problems: 0 } : undefined
+    await change($, turnId, () => ({ facts, code: about }))
+    const { request, findings } = await judge($, session, isKnown ? null : code, answer)
+    const problems = findings.filter(one => IN_CODE.includes(one.kind)).length
+    await change($, turnId, () => ({ status: 'done', request, findings, code: about && { ...about, problems } }))
+    if (code && !isKnown) {
+      await update($, checked, ids => [...ids, ...code.ids])
+    }
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error)
     await change($, turnId, () => ({ status: 'failed', reason }))
@@ -148,6 +184,24 @@ const headline = (report: Report) => {
     return `Judge: the answer "${report.about}" was not checked: ${report.reason}`
   }
   return `Judge: about the answer "${report.about}" (only you see this)`
+}
+
+/** What the user reads about the code, or undefined when the session changed none. */
+const codeLine = ({ code, status }: Report, all: Report[]) => {
+  if (!code || status !== 'done') {
+    return undefined
+  }
+  const problems = (n: number) => `${n || 'no'} problem${n > 1 ? 's' : ''}`
+  if (!code.isKnown) {
+    const total = code.files.length + code.left.length
+    const files = code.left.length ? `${code.files.length} of ${total} changed files` : `${total} changed file${total > 1 ? 's' : ''}`
+    return `The code: ${files} checked, ${problems(code.problems)} found.`
+  }
+  if (all.some(one => one.status === 'checking' && one.code?.ids.some(id => code.ids.includes(id)))) {
+    return 'The code: still being checked, in the report of the turn that changed it.'
+  }
+  const open = all.flatMap(one => one.findings).filter(one => IN_CODE.includes(one.kind)).length
+  return `The code: not changed since it was checked, ${problems(open)} still open.`
 }
 
 export const register: Register = on => {
@@ -214,6 +268,7 @@ export const register: Register = on => {
                 />
               </Box>
             )}
+            {codeLine(report, list) && <Text bold>{codeLine(report, list)}</Text>}
             {report.facts.length > 0 && <Text>{`What the log shows: ${report.facts.join(' · ')}`}</Text>}
             {report.status === 'done' && report.findings.length === 0 && (
               <Text dimColor>Nothing to fix that can be proven.</Text>
