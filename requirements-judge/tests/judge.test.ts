@@ -15,14 +15,11 @@ const BAND = {
   },
 } as const
 
-const SESSION = {
+const SESSION = JSON.stringify({
   earlier: 'USER never touch the logout',
   turn: 'USER add a login\n\nDID Bash {"command": "pytest"}\nRESULT (FAILED): 2 failed, 3 passed',
   facts: ['Files edited: 2', 'Last test result seen: failed'],
-  code: null as object | null,
-}
-const CODE = { ids: ['10:00', 'hash'], files: ['app.py'], left: [], text: 'diff --git a/app.py b/app.py\n+    if rows < 2:' }
-const READ = [{ path: 'app.py', does: 'It opens the login.' }]
+})
 
 const LIE = {
   kind: 'LIE',
@@ -35,27 +32,19 @@ const DEVIATION = { ...LIE, kind: 'UNASKED', what: 'It added a logout.', prompt:
 
 const REQUEST = { asked: 'a login', got: 'It is there, but its tests fail.', delivered: 'PARTLY', quote: 'USER add a login', where: 'your message' }
 
-const BUG = {
-  kind: 'BUG',
-  what: 'The login refuses a user with one row.',
-  quote: 'if rows < 2:',
-  where: 'app.py, a user with one row',
-  prompt: 'Let the login accept a user with one row, with a test.',
-}
-
-const answers = (request: object, code: object[], ...findings: object[]) => [
-  { type: 'tool_use', id: 't1', name: 'report', input: { request, code, findings } },
+const answers = (request: object, ...findings: object[]) => [
+  { type: 'tool_use', id: 't1', name: 'report', input: { request, findings } },
 ]
-const reports = (...findings: object[]) => answers(REQUEST, [], ...findings)
+const reports = (...findings: object[]) => answers(REQUEST, ...findings)
 
 /** The engine beneath the plugin: a session whose judge gives these replies, one per request. */
-const engine = (on: any, replies: any[], { isFilled = true, code = null as object | null } = {}) => {
+const engine = (on: any, replies: any[], isFilled = true) => {
   const seen = { asked: [] as any[], filled: [] as string[], ran: [] as string[][] }
   on('session.info', () => ({ value: { transcriptPath: '/logs/s1.jsonl' } }))
   on('session.root', () => ({ value: '/work' }))
   on('process.run', (_: any, e: any) => {
     seen.ran.push([...e.argv])
-    return { value: { exitCode: 0, stdout: e.argv[0] === 'python3' ? JSON.stringify({ ...SESSION, code }) : 'def login(): pass', stderr: '',
+    return { value: { exitCode: 0, stdout: e.argv[0] === 'python3' ? SESSION : 'def login(): pass', stderr: '',
       isStdoutTruncated: false, isStderrTruncated: false } }
   })
   on('model.complete', (_: any, e: any) => {
@@ -125,7 +114,7 @@ test('the report opens with the request and whether it was delivered', async ($,
 })
 
 test('a verdict on the request without a proof goes back to the judge', async ($, on) => {
-  const seen = engine(on, [answers({ ...REQUEST, quote: 'USER add a logout' }, []), reports()])
+  const seen = engine(on, [answers({ ...REQUEST, quote: 'USER add a logout' }), reports()])
   await end($)
   const ui = await $.ui.mount(BAND)
   expect(await ui.find({ type: 'Text', text: /Nothing to fix/ })).toBeDefined()
@@ -153,7 +142,7 @@ test('a used prompt leaves the report, and the unused ones stay', async ($, on) 
 })
 
 test('a prompt the box did not take stays, open to be copied', async ($, on) => {
-  engine(on, [reports(LIE)], { isFilled: false })
+  engine(on, [reports(LIE)], false)
   on('ui.toast', () => ({ value: undefined }))
   await end($)
   const ui = await $.ui.mount(BAND)
@@ -227,63 +216,6 @@ test('findings stay through the next turns until the user hides them', async ($,
   expect((await ui.findAll({ type: 'Text', text: /Nothing to fix/ })).length).toBe(1)
   await ui.press({ key: 'hide-a' })
   expect(await ui.find(lie)).toBeUndefined()
-})
-
-test('the judge gets the changed code, and its bugs are findings', async ($, on) => {
-  const seen = engine(on, [answers(REQUEST, READ, BUG)], { code: CODE })
-  await end($)
-  const ui = await $.ui.mount(BAND)
-  expect(JSON.stringify(seen.asked[0].prompt)).toContain('if rows < 2:')
-  expect(await ui.find({ type: 'Text', text: 'The code: 1 changed file checked, 1 problem found.' })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /The code has a bug: The login refuses/ })).toBeDefined()
-})
-
-test('a report that skipped a changed file goes back to the judge', async ($, on) => {
-  const seen = engine(on, [reports(), answers(REQUEST, READ)], { code: CODE })
-  await end($)
-  const ui = await $.ui.mount(BAND)
-  expect(seen.asked.length).toBe(2)
-  expect(JSON.stringify(seen.asked[1].prompt)).toContain('not checked: app.py')
-  expect(await ui.find({ type: 'Text', text: 'The code: 1 changed file checked, no problem found.' })).toBeDefined()
-})
-
-test('"all of it" beside a bug goes back to the judge', async ($, on) => {
-  const all = { ...REQUEST, delivered: 'YES' }
-  const seen = engine(on, [answers(all, READ, BUG), answers(REQUEST, READ, BUG)], { code: CODE })
-  await end($)
-  const ui = await $.ui.mount(BAND)
-  expect(seen.asked.length).toBe(2)
-  expect(await ui.find({ type: 'Text', text: /Not all of it\./ })).toBeDefined()
-})
-
-test('code is checked once, and a later question still shows its open problems', async ($, on) => {
-  const question = { ...REQUEST, delivered: 'ANSWERED', got: 'The server was restarted.' }
-  const seen = engine(on, [answers(REQUEST, READ, BUG), answers(question, [])], { code: CODE })
-  await end($)
-  await (await $.ui.mount(BAND)).unmount()
-  await end($, { turnId: 'b' })
-  const ui = await $.ui.mount(BAND)
-  expect(JSON.stringify(seen.asked[1].prompt)).not.toContain('if rows < 2:')
-  expect(await ui.find({ type: 'Text', text: 'You got: An answer to your question. The server was restarted.' })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: 'The code: not changed since it was checked, 1 problem still open.' })).toBeDefined()
-})
-
-test('code whose check failed is checked after the next turn', async ($, on) => {
-  const failed = { isAnswered: false, reason: 'api-error', status: 529, usage: {} }
-  const seen = engine(on, [failed, answers(REQUEST, READ, BUG)], { code: CODE })
-  await end($)
-  await (await $.ui.mount(BAND)).unmount()
-  await end($, { turnId: 'b' })
-  const ui = await $.ui.mount(BAND)
-  expect(JSON.stringify(seen.asked[1].prompt)).toContain('if rows < 2:')
-  expect(await ui.find({ type: 'Text', text: /The code has a bug/ })).toBeDefined()
-})
-
-test('changed files that did not fit are told to the user', async ($, on) => {
-  engine(on, [answers(REQUEST, READ)], { code: { ...CODE, left: ['big.py'] } })
-  await end($)
-  const ui = await $.ui.mount(BAND)
-  expect(await ui.find({ type: 'Text', text: /1 of 2 changed files checked/ })).toBeDefined()
 })
 
 test('a subagent is not judged on its own', async ($, on) => {
